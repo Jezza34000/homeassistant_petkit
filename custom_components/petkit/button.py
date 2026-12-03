@@ -15,7 +15,6 @@ from pypetkitapi import (
     DEVICES_FEEDER,
     DEVICES_LITTER_BOX,
     DEVICES_WATER_FOUNTAIN,
-    LITTER_WITH_CAMERA,
     T3,
     T4,
     T5,
@@ -251,7 +250,16 @@ BUTTON_MAPPING: dict[type[PetkitDevices], list[PetKitButtonDesc]] = {
                 DeviceCommand.CONTROL_DEVICE,
                 {DeviceAction.START: LBCommand.RESET_N60_DEODOR},
             ),
-            only_for_types=LITTER_WITH_CAMERA,
+            only_for_types=[T5],
+        ),
+        PetKitButtonDesc(
+            key="Reset N60 odor eliminator",
+            translation_key="reset_n60_odor_eliminator",
+            action=lambda api, device: api.send_api_request(
+                device.id,
+                LitterCommand.RESET_N60_DEODORIZER,
+            ),
+            only_for_types=[T6, T7],
         ),
         PetKitButtonDesc(
             key="Level litter",
