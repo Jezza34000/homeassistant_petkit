@@ -52,6 +52,7 @@ from homeassistant.const import (
     UnitOfTime,
     UnitOfVolume,
 )
+from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 
 from .const import (
     DEVICE_STATUS_MAP,
@@ -1151,13 +1152,13 @@ class PetkitMqttStatusSensor(SensorEntity):
         self._listener: PetkitIotMqttListener = mqtt_listener
         self._entry = entry
         self._attr_unique_id = f"{entry.entry_id}_mqtt_status"
-        self._attr_device_info = {
-            "identifiers": {(DOMAIN, f"{entry.entry_id}_mqtt")},
-            "name": "Petkit MQTT",
-            "manufacturer": "Petkit",
-            "model": "IoT MQTT Listener",
-            "entry_type": "service",
-        }
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, f"{entry.entry_id}_mqtt")},
+            name="Petkit MQTT",
+            manufacturer="Petkit",
+            model="IoT MQTT Listener",
+            entry_type=DeviceEntryType.SERVICE,
+        )
 
     @property
     def native_value(self) -> str:

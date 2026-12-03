@@ -28,30 +28,29 @@ _DevicesT = TypeVar("_DevicesT", bound=Feeder | Litter | WaterFountain | Purifie
 def _build_device_info(
     device: Feeder | Litter | WaterFountain | Purifier | Pet,
 ) -> DeviceInfo:
-    """Build a DeviceInfo dict from a Petkit device."""
-
-    device_info = DeviceInfo(
-        identifiers={(DOMAIN, device.sn)},
-        manufacturer="Petkit",
-        model=device.device_nfo.modele_name,
-        model_id=device.device_nfo.device_type.upper(),
-        name=device.name,
-    )
+    """Build a DeviceInfo from a Petkit device."""
+    device_info_kwargs: dict[str, Any] = {
+        "identifiers": {(DOMAIN, device.sn)},
+        "manufacturer": "Petkit",
+        "model": device.device_nfo.modele_name,
+        "model_id": device.device_nfo.device_type.upper(),
+        "name": device.name,
+    }
 
     if not isinstance(device, Pet):
         if device.mac is not None:
-            device_info["connections"] = {(CONNECTION_NETWORK_MAC, device.mac)}
+            device_info_kwargs["connections"] = {(CONNECTION_NETWORK_MAC, device.mac)}
 
         if device.firmware is not None:
-            device_info["sw_version"] = str(device.firmware)
+            device_info_kwargs["sw_version"] = str(device.firmware)
 
         if device.hardware is not None:
-            device_info["hw_version"] = str(device.hardware)
+            device_info_kwargs["hw_version"] = str(device.hardware)
 
         if device.sn is not None:
-            device_info["serial_number"] = str(device.sn)
+            device_info_kwargs["serial_number"] = str(device.sn)
 
-    return device_info
+    return DeviceInfo(**device_info_kwargs)
 
 
 @dataclass(frozen=True, kw_only=True)
