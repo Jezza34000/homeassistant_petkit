@@ -34,6 +34,9 @@ NOTIFICATION_SECTION = "notifications_options"
 CONF_ENABLED_NOTIFICATIONS = "enabled_notifications"
 
 NOTIFICATION_CAT_LITTER_EVENT = "litter_event"
+
+# Fired for each new litter box record
+EVENT_RECORD_ADDED = "petkit_record_added"
 NOTIFICATION_CAT_LITTER_BOX_FULL = "litter_box_full"
 NOTIFICATION_CAT_LITTER_SAND_LOW = "litter_sand_low"
 NOTIFICATION_CAT_LITTER_ERROR = "litter_error"
