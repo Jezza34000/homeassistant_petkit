@@ -15,10 +15,12 @@ from pypetkitapi import (
     FEEDER,
     FEEDER_MINI,
     Feeder,
+    Litter,
+    Pet,
     PetKitClient,
     PypetkitError,
 )
-from pypetkitapi.command import FeederCommand
+from pypetkitapi.command import FeederCommand, PetCommand
 import voluptuous as vol
 
 from homeassistant.const import (
@@ -120,6 +122,32 @@ PLATFORMS: list[Platform] = [
 SERVICE_SET_FEEDING_SCHEDULE = "set_feeding_schedule"
 SERVICE_SKIP_SCHEDULED_FEED = "skip_scheduled_feed"
 SERVICE_RESTORE_SCHEDULED_FEED = "restore_scheduled_feed"
+SERVICE_UPDATE_LITTER_BOX_USAGE_RECORD = "update_litter_box_usage_record"
+SERVICE_UPDATE_PET_WEIGHT = "update_pet_weight"
+
+SERVICE_UPDATE_LITTER_BOX_USAGE_RECORD_SCHEMA = vol.Schema(
+    {
+        vol.Required("device_id"): vol.Coerce(int),
+        vol.Required("new_pet_id"): vol.Coerce(int),
+        vol.Required("time_out"): vol.Coerce(int),
+        # Leave out for a visit with no pet: the library then sends -3, as the
+        # PetKit app does.
+        vol.Optional("old_pet_id"): vol.Any(None, vol.Coerce(int)),
+    }
+)
+
+# Same limits and precision as the pet weight number entity.
+PET_WEIGHT_MIN_KG = 1.0
+PET_WEIGHT_MAX_KG = 100.0
+PET_WEIGHT_TO_KG = {"kg": 1.0, "g": 0.001, "lbs": 0.45359237}
+
+SERVICE_UPDATE_PET_WEIGHT_SCHEMA = vol.Schema(
+    {
+        vol.Required("pet_id"): vol.Coerce(int),
+        vol.Required("weight"): vol.Coerce(float),
+        vol.Optional("unit", default="kg"): vol.In(list(PET_WEIGHT_TO_KG)),
+    }
+)
 
 # Types whose app client can skip/restore a planned meal for today. D3 and up
 # call <type>/removeDailyFeed and restoreDailyFeed; Feeder and Feeder Mini call
@@ -351,6 +379,91 @@ async def _async_handle_scheduled_feed(
         )
     except PypetkitError as err:
         raise HomeAssistantError(f"PetKit refused the request: {err}") from err
+    await runtime.coordinator.async_request_refresh()
+
+
+def _find_runtime(hass: HomeAssistant, entity_id: int):
+    """Return the runtime data of the entry that knows this device or pet id."""
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        runtime = getattr(entry, "runtime_data", None)
+        if runtime and entity_id in runtime.client.petkit_entities:
+            return runtime
+    return None
+
+
+async def _async_handle_update_litter_box_usage_record(
+    hass: HomeAssistant, call: ServiceCall
+) -> None:
+    """Assign a litter box toilet visit to another pet."""
+    device_id = call.data["device_id"]
+    new_pet_id = call.data["new_pet_id"]
+    old_pet_id = call.data.get("old_pet_id")
+
+    runtime = _find_runtime(hass, device_id)
+    if runtime is None:
+        raise ServiceValidationError(f"Petkit device {device_id} not found")
+    device = runtime.client.petkit_entities[device_id]
+    device_type_id = getattr(getattr(device, "device_nfo", None), "type", None)
+    if not isinstance(device, Litter) or device_type_id is None:
+        raise ServiceValidationError(f"Device {device_id} is not a litter box")
+    if not isinstance(runtime.client.petkit_entities.get(new_pet_id), Pet):
+        raise ServiceValidationError(f"Pet {new_pet_id} not found on this account")
+
+    setting: dict[str, Any] = {
+        "device_id": device_id,
+        "time_out": call.data["time_out"],
+        # The cloud wants the box's own type id (21 for a T5, 15 for a T4).
+        "type": device_type_id,
+    }
+    # A visit with no pet (no id, 0 or negative) is left to the library,
+    # which sends -3 as the PetKit app does.
+    if old_pet_id is not None and old_pet_id > 0:
+        setting["old_pet_id"] = old_pet_id
+    LOGGER.debug(
+        "Updating litter record: device=%s old_pet=%s new_pet=%s time_out=%s",
+        device_id,
+        old_pet_id,
+        new_pet_id,
+        setting["time_out"],
+    )
+    try:
+        sent = await runtime.client.send_api_request(
+            new_pet_id, PetCommand.UPDATE_USAGE_RECORD, setting
+        )
+    except PypetkitError as err:
+        raise HomeAssistantError(f"PetKit refused the request: {err}") from err
+    if not sent:
+        raise HomeAssistantError("The PetKit library did not send the request")
+    await runtime.coordinator.async_request_refresh()
+
+
+async def _async_handle_update_pet_weight(
+    hass: HomeAssistant, call: ServiceCall
+) -> None:
+    """Set the weight in a pet's PetKit profile."""
+    pet_id = call.data["pet_id"]
+    unit = call.data["unit"]
+    weight_kg = round(call.data["weight"] * PET_WEIGHT_TO_KG[unit], 1)
+    if not PET_WEIGHT_MIN_KG <= weight_kg <= PET_WEIGHT_MAX_KG:
+        raise ServiceValidationError(
+            f"Weight {call.data['weight']} {unit} is outside "
+            f"{PET_WEIGHT_MIN_KG}-{PET_WEIGHT_MAX_KG} kg"
+        )
+
+    runtime = _find_runtime(hass, pet_id)
+    if runtime is None or not isinstance(runtime.client.petkit_entities[pet_id], Pet):
+        raise ServiceValidationError(f"Pet {pet_id} not found")
+
+    LOGGER.debug("Updating weight for pet %s: %s kg", pet_id, weight_kg)
+    # Kilograms, as the pet weight number entity sends it.
+    try:
+        sent = await runtime.client.send_api_request(
+            pet_id, PetCommand.PET_UPDATE_SETTING, {"weight": weight_kg}
+        )
+    except PypetkitError as err:
+        raise HomeAssistantError(f"PetKit refused the request: {err}") from err
+    if not sent:
+        raise HomeAssistantError("The PetKit library did not send the request")
     await runtime.coordinator.async_request_refresh()
 
 
@@ -614,6 +727,30 @@ async def async_setup_entry(
             SERVICE_RESTORE_SCHEDULED_FEED,
             handle_restore_scheduled_feed,
             schema=SERVICE_SCHEDULED_FEED_SCHEMA,
+        )
+
+    if not hass.services.has_service(DOMAIN, SERVICE_UPDATE_LITTER_BOX_USAGE_RECORD):
+
+        async def handle_update_litter_box_usage_record(call: ServiceCall) -> None:
+            await _async_handle_update_litter_box_usage_record(hass, call)
+
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_UPDATE_LITTER_BOX_USAGE_RECORD,
+            handle_update_litter_box_usage_record,
+            schema=SERVICE_UPDATE_LITTER_BOX_USAGE_RECORD_SCHEMA,
+        )
+
+    if not hass.services.has_service(DOMAIN, SERVICE_UPDATE_PET_WEIGHT):
+
+        async def handle_update_pet_weight(call: ServiceCall) -> None:
+            await _async_handle_update_pet_weight(hass, call)
+
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_UPDATE_PET_WEIGHT,
+            handle_update_pet_weight,
+            schema=SERVICE_UPDATE_PET_WEIGHT_SCHEMA,
         )
 
     return True

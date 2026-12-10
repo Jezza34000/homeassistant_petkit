@@ -242,3 +242,57 @@ template:
              | default([], true)
              | selectattr('pet_name', 'eq', 'Moon') | list | count }}
 ```
+
+## Litter box visits
+
+Every new record in a litter box's list (a visit, a cleaning, and so on)
+fires a `petkit_record_added` event, on every litter box model. The event
+carries `device_id`, `device_name`, `event_type_id`, `enum_event_type`,
+`record_timestamp`, `pet_id`, `pet_name`, `pet_weight` (grams), `duration`
+(seconds in the box, when the record has both times) and `record`, a summary
+of the record with `time_in` and `time_out`. Video keys, signed media URLs and
+the account id are left out. Use the event's own data in automations: the
+sensors may not have updated yet when it fires.
+
+Each record fires once, as it is when first seen. Changes to a record already
+seen don't fire again: a pet filled in later, or events added inside it (on
+camera models, cleaning after a visit is part of the visit's record). The
+records already listed when the integration starts don't fire, so a restart
+does not replay the day. An event can come late (for example after the box
+was offline), so use `record_timestamp` for when it happened.
+
+On the T3 and T4, the diagnostic `Device records history` sensor shows the
+time of the last pet visit, with today's records, newest first, in its
+`records` attribute (not stored by the recorder).
+
+### Correct which pet used the box
+
+`petkit.update_litter_box_usage_record` assigns a visit to another pet, as
+the app does. It needs the box's `device_id`, the visit's `time_out` (from
+the event or the `records` attribute), the `new_pet_id`, and the
+`old_pet_id` when the visit already has a pet:
+
+```yaml
+triggers:
+  - trigger: event
+    event_type: petkit_record_added
+    event_data:
+      event_type_id: 10
+conditions:
+  - condition: template
+    # No pet: a missing, zero or negative pet id. old_pet_id is then left
+    # out and sent as -3, as the PetKit app does for a visit with no pet.
+    value_template: >
+      {{ (trigger.event.data.pet_id or 0) <= 0
+         and trigger.event.data.record.time_out is defined }}
+actions:
+  # Replace 123456789 with the pet id another source (a camera, a tag) chose
+  - action: petkit.update_litter_box_usage_record
+    data:
+      device_id: "{{ trigger.event.data.device_id }}"
+      time_out: "{{ trigger.event.data.record.time_out }}"
+      new_pet_id: 123456789
+```
+
+`petkit.update_pet_weight` sets the weight in a pet's profile in kg, g or
+lbs, like the pet weight number entity.
