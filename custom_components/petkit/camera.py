@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
@@ -25,18 +24,18 @@ from pypetkitapi import (
     MediaType,
     WaterFountain,
 )
-from webrtc_models import RTCIceCandidateInit, RTCIceServer
+from webrtc_models import RTCConfiguration, RTCIceCandidateInit, RTCIceServer
 
 from homeassistant.components.camera import (
     CameraCapabilities,
     CameraEntityDescription,
     WebRTCAnswer,
     WebRTCCandidate,
+    WebRTCClientConfiguration,
     WebRTCError,
     WebRTCSendMessage,
 )
 from homeassistant.components.camera.const import StreamType
-from homeassistant.components.web_rtc import async_register_ice_servers
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.network import NoURLAvailableError, get_url
@@ -161,7 +160,6 @@ class PetkitWebRTCCamera(PetkitCameraBaseEntity):
         self._agora_rtm = AgoraRTMSignaling(AGORA_APP_ID)
         self._agora_response: AgoraResponse | None = None
         self._ice_servers: list[RTCIceServer] = []
-        self._remove_ice_servers: Callable[[], None] | None = None
         self._go2rtc_browser_sessions: dict[str, _BrowserSession] = {}
 
     @property
@@ -188,7 +186,7 @@ class PetkitWebRTCCamera(PetkitCameraBaseEntity):
         return attributes
 
     async def async_added_to_hass(self) -> None:
-        """Register ICE callback when entity is added."""
+        """Register the camera and its shared go2rtc stream when added."""
         await super().async_added_to_hass()
         self.hass.data.setdefault(DOMAIN, {}).setdefault("cameras", {})
         self.hass.data[DOMAIN]["cameras"][str(self.device.id)] = self
@@ -201,16 +199,9 @@ class PetkitWebRTCCamera(PetkitCameraBaseEntity):
                     self.device.id,
                     err,
                 )
-        self._remove_ice_servers = async_register_ice_servers(
-            self.hass,
-            self.get_ice_servers,
-        )
 
     async def async_will_remove_from_hass(self) -> None:
-        """Cleanup callbacks and websocket sessions."""
-        if self._remove_ice_servers:
-            self._remove_ice_servers()
-            self._remove_ice_servers = None
+        """Unregister the camera, its go2rtc stream and its WebRTC sessions."""
         if DOMAIN in self.hass.data and "cameras" in self.hass.data[DOMAIN]:
             self.hass.data[DOMAIN]["cameras"].pop(str(self.device.id), None)
 
@@ -384,9 +375,17 @@ class PetkitWebRTCCamera(PetkitCameraBaseEntity):
         if session.ws_client is not None:
             self.hass.async_create_task(session.ws_client.close())
 
-    def get_ice_servers(self) -> list[RTCIceServer]:
-        """Return cached Agora ICE servers for Home Assistant frontend."""
-        return self._ice_servers
+    @callback
+    def _async_get_webrtc_client_configuration(self) -> WebRTCClientConfiguration:
+        """Offer the cached Agora ICE servers for this camera's sessions only.
+
+        Home Assistant adds its registered ICE servers on top. Registering the
+        Agora servers globally with async_register_ice_servers would hand them
+        to every camera's WebRTC sessions, including other integrations'.
+        """
+        return WebRTCClientConfiguration(
+            configuration=RTCConfiguration(ice_servers=list(self._ice_servers))
+        )
 
     async def _async_close_stream(self, *, send_stop: bool = False) -> None:
         """Close browser WebRTC sessions and any local RTM state."""
