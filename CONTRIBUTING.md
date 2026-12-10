@@ -15,8 +15,8 @@ Pull requests are the best way to propose changes to the codebase.
 
 1. Fork the repo and create your branch from `main`.
 2. If you've changed something, update the documentation.
-3. Make sure your code lints (using `scripts/lint`).
-4. Test you contribution.
+3. Run the pre-commit checks described below.
+4. Test your contribution.
 5. Issue that pull request!
 
 ## Any contributions you make will be under the MIT Software License
@@ -44,17 +44,24 @@ People _love_ thorough bug reports. I'm not even kidding.
 
 ## Use a Consistent Coding Style
 
-Use [black](https://github.com/ambv/black) to make sure the code follows the style.
+The pull request workflow uses Python 3.14 and the `precommit` tox environment
+from [pyproject.toml](pyproject.toml). In an activated Python 3.14 virtual
+environment, run these commands from the repository root:
 
-## Test your code modification
+```bash
+python -m pip install tox pytest
+python -m tox -e precommit
+```
 
-This custom component is based on [integration_blueprint template](https://github.com/ludeeus/integration_blueprint).
+## Test feeding schedule changes
 
-It comes with development environment in a container, easy to launch
-if you use Visual Studio Code. With this container you will have a stand alone
-Home Assistant instance running and already configured with the included
-[`configuration.yaml`](./config/configuration.yaml)
-file.
+The [schedule tests](tests/test_schedule.py) exercise weekday conversion, portion
+sizes and plan updates without a feeder or a running Home Assistant instance.
+In the same environment, run:
+
+```bash
+python -m unittest discover -s tests
+```
 
 ## License
 
