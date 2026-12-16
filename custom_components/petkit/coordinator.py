@@ -48,11 +48,13 @@ from .const import (
     DEFAULT_MEDIA_PATH,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    EVENT_RECORD_ADDED,
     LOGGER,
     MEDIA_SECTION,
     SCAN_INTERVAL_FAST,
     SCAN_INTERVAL_SLOW,
 )
+from .records import RecordTracker, record_event_data
 
 
 class PetkitDataUpdateCoordinator(DataUpdateCoordinator):
@@ -73,6 +75,9 @@ class PetkitDataUpdateCoordinator(DataUpdateCoordinator):
         self.current_devices = set()
         self.fast_poll_tic = 0
         self.mqtt_connected = False
+        # Litter records already reported, per device id
+        self._started = int(datetime.now(UTC).timestamp())
+        self._record_trackers: dict[int, RecordTracker] = {}
 
     def enable_smart_polling(self, nb_tic: int) -> None:
         """Enable smart polling."""
@@ -148,7 +153,40 @@ class PetkitDataUpdateCoordinator(DataUpdateCoordinator):
                             remove_config_entry_id=self.config_entry.entry_id,
                         )
             self.previous_devices = self.current_devices
+            try:
+                self._fire_new_record_events(data)
+            except Exception:  # noqa: BLE001 - never fail the refresh for events
+                LOGGER.exception("Could not fire PetKit record events")
             return data
+
+    def _fire_new_record_events(self, data: dict[int, Any]) -> None:
+        """Fire petkit_record_added for each litter record not seen before.
+
+        Records already listed on the first fetch after startup are not
+        reported (records.RecordTracker), so a restart does not replay the day.
+        """
+        now = int(datetime.now(UTC).timestamp())
+        for device_id, device in data.items():
+            if not isinstance(device, Litter):
+                continue
+            tracker = self._record_trackers.get(device_id)
+            if tracker is None:
+                tracker = self._record_trackers[device_id] = RecordTracker(
+                    self._started
+                )
+            new_records = tracker.new_records(device.device_records, now)
+            if not new_records:
+                continue
+            device_name = (
+                getattr(getattr(device, "device_nfo", None), "device_name", None)
+                or getattr(device, "name", None)
+                or f"PetKit {device_id}"
+            )
+            for record in new_records:
+                self.hass.bus.async_fire(
+                    EVENT_RECORD_ADDED,
+                    record_event_data(device_id, device_name, record),
+                )
 
 
 class PetkitMediaUpdateCoordinator(DataUpdateCoordinator):

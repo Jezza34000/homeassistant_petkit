@@ -64,6 +64,7 @@ from .const import (
     POWER_OPTIONS,
 )
 from .entity import PetKitDescSensorBase, PetkitEntity
+from .records import EVENT_TYPE_PET_VISIT, latest_record, records_history
 from .utils import (
     count_drink_events,
     get_last_drink_attributes,
@@ -121,6 +122,14 @@ def get_bt_state_text(state: BluetoothState) -> str | None:
         BluetoothState.CONNECTED: "Connected",
         BluetoothState.ERROR: "Error",
     }.get(state, "Unknown")
+
+
+def get_last_visit_time(device) -> datetime | None:
+    """Return the time of the newest pet visit in today's litter records."""
+    record = latest_record(device.device_records, EVENT_TYPE_PET_VISIT)
+    if record is None:
+        return None
+    return datetime.fromtimestamp(int(record.timestamp), tz=UTC)
 
 
 def format_pet_date(timestamp):
@@ -576,6 +585,17 @@ SENSOR_MAPPING: dict[type[PetkitDevices], list[PetKitSensorDesc]] = {
             value=lambda device: device.state.sand_tray_left_day,
             only_for_types=[T7],
         ),
+        PetKitSensorDesc(
+            key="Device records history",
+            translation_key="device_records_history",
+            entity_category=EntityCategory.DIAGNOSTIC,
+            device_class=SensorDeviceClass.TIMESTAMP,
+            value=get_last_visit_time,
+            attributes=lambda device: records_history(device.device_records),
+            only_for_types=LITTER_NO_CAMERA,
+            force_add=LITTER_NO_CAMERA,
+            restore_state=True,
+        ),
     ],
     WaterFountain: [
         *COMMON_ENTITIES,
@@ -1021,9 +1041,10 @@ class PetkitSensor(PetkitEntity, RestoreSensor):
 
     entity_description: PetKitSensorDesc
     _restored_native_value: Any = None
-    # The drink event list can outgrow the recorder attribute size limit, and
-    # every event is already kept by the device: don't store it in the database.
-    _unrecorded_attributes = frozenset({"events"})
+    # The drink event and litter record lists can outgrow the recorder
+    # attribute size limit, and the device keeps them anyway: don't store them
+    # in the database.
+    _unrecorded_attributes = frozenset({"events", "records"})
 
     def __init__(
         self,

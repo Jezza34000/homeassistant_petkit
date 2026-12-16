@@ -254,3 +254,91 @@ restore_scheduled_feed:
       example: "27000"
       selector:
         text:
+
+update_litter_box_usage_record:
+  name: Update litter box usage record
+  description: >
+    Assign a litter box toilet visit to another pet, as re-assigning a record
+    in the PetKit app does. Useful when the box picked the wrong pet, or none,
+    and another source (a camera, a tag) knows which pet it was.
+  fields:
+    device_id:
+      name: Device ID
+      description: The numeric Petkit device ID of the litter box.
+      required: true
+      example: 10014481
+      selector:
+        number:
+          min: 1
+          mode: box
+    time_out:
+      name: Time out
+      description: >
+        The out time of the visit to change, in epoch seconds (the record's
+        time_out in the Device records history sensor or the
+        petkit_record_added event).
+      required: true
+      example: 1778271882
+      selector:
+        number:
+          min: 1
+          mode: box
+    new_pet_id:
+      name: New pet ID
+      description: The numeric Petkit pet ID the visit belongs to.
+      required: true
+      example: 123456789
+      selector:
+        number:
+          min: 1
+          mode: box
+    old_pet_id:
+      name: Old pet ID
+      description: >
+        The pet ID the visit is assigned to now. Leave it out (or give 0 or a
+        negative number) for a visit with no pet; it is then sent as -3, as
+        the PetKit app does.
+      required: false
+      example: 987654321
+      selector:
+        number:
+          mode: box
+
+update_pet_weight:
+  name: Update pet weight
+  description: >
+    Set the weight in a pet's PetKit profile, like the pet weight number
+    entity, in kilograms, grams or pounds. It is stored in kilograms rounded
+    to 0.1, between 1 and 100 kg.
+  fields:
+    pet_id:
+      name: Pet ID
+      description: The numeric Petkit pet ID.
+      required: true
+      example: 123456789
+      selector:
+        number:
+          min: 1
+          mode: box
+    weight:
+      name: Weight
+      description: The weight, in the unit chosen below.
+      required: true
+      example: 4.2
+      selector:
+        number:
+          min: 0
+          step: 0.01
+          mode: box
+    unit:
+      name: Unit
+      description: The unit of the weight. Defaults to kg.
+      required: false
+      default: kg
+      example: lbs
+      selector:
+        select:
+          options:
+            - kg
+            - g
+            - lbs
