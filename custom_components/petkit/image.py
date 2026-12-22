@@ -192,8 +192,10 @@ class PetkitImage(PetkitEntity, ImageEntity):
         ]
 
         if not matching_media_files:
-            LOGGER.info(
-                f"No media files found for device id = {self.device.id} and event key = {event_key}"
+            LOGGER.debug(
+                "No media files found for device id = %s and event key = %s",
+                self.device.id,
+                event_key,
             )
             self._attr_image_last_updated = None
             self._last_image_file = None

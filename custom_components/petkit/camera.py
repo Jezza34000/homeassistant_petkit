@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+import contextlib
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
 
+import aiofiles
 from go2rtc_client.ws import (
     Go2RtcWsClient,
     WebRTCAnswer as Go2RTCAnswer,
@@ -38,6 +40,7 @@ from homeassistant.components.camera import (
 from homeassistant.components.camera.const import StreamType
 from homeassistant.components.web_rtc import async_register_ice_servers
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 
@@ -122,18 +125,6 @@ async def async_setup_entry(
         for entity_description in descriptions
         if entity_description.is_supported(device)
     ]
-    if entities:
-        results = await asyncio.gather(
-            *(entity.async_prepare_agora() for entity in entities),
-            return_exceptions=True,
-        )
-        for entity, result in zip(entities, results, strict=False):
-            if isinstance(result, Exception):
-                LOGGER.debug(
-                    "Failed to prefetch Agora context for %s: %s",
-                    entity.entity_id,
-                    result,
-                )
 
     async_add_entities(entities)
 
@@ -163,6 +154,7 @@ class PetkitWebRTCCamera(PetkitCameraBaseEntity):
         self._ice_servers: list[RTCIceServer] = []
         self._remove_ice_servers: Callable[[], None] | None = None
         self._go2rtc_browser_sessions: dict[str, _BrowserSession] = {}
+        self._startup_task: asyncio.Task[None] | None = None
 
     @property
     def available(self) -> bool:
@@ -188,26 +180,28 @@ class PetkitWebRTCCamera(PetkitCameraBaseEntity):
         return attributes
 
     async def async_added_to_hass(self) -> None:
-        """Register ICE callback when entity is added."""
+        """Register ICE callback and schedule background stream setup."""
         await super().async_added_to_hass()
         self.hass.data.setdefault(DOMAIN, {}).setdefault("cameras", {})
         self.hass.data[DOMAIN]["cameras"][str(self.device.id)] = self
-        if get_go2rtc_stream_manager(self.hass).is_available():
-            try:
-                await get_go2rtc_stream_manager(self.hass).async_ensure_stream(self)
-            except RuntimeError as err:
-                LOGGER.debug(
-                    "Failed to register shared go2rtc stream for %s: %s",
-                    self.device.id,
-                    err,
-                )
         self._remove_ice_servers = async_register_ice_servers(
             self.hass,
             self.get_ice_servers,
         )
+        self._startup_task = self.coordinator.config_entry.async_create_background_task(
+            self.hass,
+            self._async_background_setup(),
+            f"petkit_camera_setup_{self.device.id}",
+        )
 
     async def async_will_remove_from_hass(self) -> None:
         """Cleanup callbacks and websocket sessions."""
+        if self._startup_task is not None:
+            if not self._startup_task.done():
+                self._startup_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._startup_task
+            self._startup_task = None
         if self._remove_ice_servers:
             self._remove_ice_servers()
             self._remove_ice_servers = None
@@ -218,6 +212,39 @@ class PetkitWebRTCCamera(PetkitCameraBaseEntity):
             await get_go2rtc_stream_manager(self.hass).async_remove_stream(self)
         await self._async_close_stream()
         await super().async_will_remove_from_hass()
+
+    async def _async_background_setup(self) -> None:
+        """Register go2rtc stream and prefetch Agora ICE servers without blocking startup."""
+        tasks = [self._async_prefetch_agora()]
+        if get_go2rtc_stream_manager(self.hass).is_available():
+            tasks.append(self._async_register_go2rtc_stream())
+        await asyncio.gather(*tasks)
+
+    async def _async_prefetch_agora(self) -> None:
+        """Best-effort background prefetch for Agora ICE servers."""
+        try:
+            await self.async_prepare_agora()
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001
+            LOGGER.debug(
+                "Failed to prefetch Agora context for %s: %s",
+                self.entity_id or self.device.id,
+                err,
+            )
+
+    async def _async_register_go2rtc_stream(self) -> None:
+        """Best-effort background registration of the shared go2rtc stream."""
+        try:
+            await get_go2rtc_stream_manager(self.hass).async_ensure_stream(self)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001
+            LOGGER.debug(
+                "Failed to register shared go2rtc stream for %s: %s",
+                self.device.id,
+                err,
+            )
 
     async def async_prepare_agora(self) -> None:
         """Best-effort prefetch for ICE servers before first offer."""
@@ -284,8 +311,6 @@ class PetkitWebRTCCamera(PetkitCameraBaseEntity):
                         "Found latest event image: %s", latest_image.full_file_path
                     )
 
-                    import aiofiles
-
                     async with aiofiles.open(
                         latest_image.full_file_path, "rb"
                     ) as image_file:
@@ -302,24 +327,22 @@ class PetkitWebRTCCamera(PetkitCameraBaseEntity):
     @staticmethod
     async def _get_default_image() -> bytes | None:
         """Get the default placeholder image."""
+        default_image_path = Path(__file__).parent / "img" / "play.png"
         try:
-            default_image_path = Path(__file__).parent / "img" / "play.png"
-
-            if default_image_path.exists():
-                import aiofiles
-
-                async with aiofiles.open(default_image_path, "rb") as image_file:
-                    image_data = await image_file.read()
-                LOGGER.debug(
-                    "Successfully loaded default camera image (%d bytes)",
-                    len(image_data),
-                )
-                return image_data
+            async with aiofiles.open(default_image_path, "rb") as image_file:
+                image_data = await image_file.read()
+        except FileNotFoundError:
             LOGGER.warning("Default camera image not found at: %s", default_image_path)
+            return None
         except OSError as err:
             LOGGER.error("Failed to get default image: %s", err)
-        else:
             return None
+
+        LOGGER.debug(
+            "Successfully loaded default camera image (%d bytes)",
+            len(image_data),
+        )
+        return image_data
 
     async def stream_source(self) -> str | None:
         """Return the preferred source for downstream stream consumers."""
@@ -622,7 +645,9 @@ class PetkitWebRTCCamera(PetkitCameraBaseEntity):
         """Fetch Agora gateway + TURN endpoints and cache ICE servers."""
         self._agora_response = None
 
-        async with AgoraAPIClient() as agora_client:
+        async with AgoraAPIClient(
+            session=async_get_clientsession(self.hass)
+        ) as agora_client:
             response = await agora_client.choose_server(
                 app_id=AGORA_APP_ID,
                 token=live_feed.rtc_token,

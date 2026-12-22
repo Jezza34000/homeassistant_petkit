@@ -454,7 +454,7 @@ class AgoraAPIClient:
         async with session.post(
             url,
             data=form_data,
-            timeout=aiohttp.ClientTimeout(total=10),
+            timeout=aiohttp.ClientTimeout(total=5),
         ) as response:
             if response.status != 200:
                 raise ValueError(

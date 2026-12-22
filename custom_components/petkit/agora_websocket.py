@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 import contextlib
 from dataclasses import dataclass
+from functools import lru_cache
 import json
 import logging
 import secrets
@@ -25,15 +26,13 @@ from .agora_sdp import parse_offer_to_ortc
 LOGGER = logging.getLogger(__name__)
 
 
-def _create_ws_ssl_context() -> ssl.SSLContext:
-    """Create a secure SSL context for Agora edge WebSocket."""
+@lru_cache(maxsize=1)
+def _get_ws_ssl_context() -> ssl.SSLContext:
+    """Create and cache a secure SSL context for Agora edge WebSocket."""
     ssl_context = ssl.create_default_context()
     ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
 
     return ssl_context
-
-
-_SSL_CONTEXT = _create_ws_ssl_context()
 
 
 @dataclass
@@ -155,6 +154,7 @@ class AgoraWebSocketHandler:
             "Agora join_v3: trying %d gateway addresses",
             len(gateway_addresses),
         )
+        ssl_context = await asyncio.to_thread(_get_ws_ssl_context)
         for gateway in gateway_addresses:
             edge_ip_dashed = gateway.ip.replace(".", "-")
             ws_url = f"wss://{edge_ip_dashed}.edge.agora.io:{gateway.port}"
@@ -163,7 +163,7 @@ class AgoraWebSocketHandler:
                 async with asyncio.timeout(10):
                     websocket = await connect(
                         ws_url,
-                        ssl=_SSL_CONTEXT,
+                        ssl=ssl_context,
                         ping_timeout=30,
                         close_timeout=30,
                     )

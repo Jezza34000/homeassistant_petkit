@@ -25,8 +25,15 @@ _HA_MANAGED_URL_ALIASES = {
 }
 _SIGN_EXPIRATION = timedelta(days=365)
 _GO2RTC_API_PATH = "api/streams"
-_REQUEST_TIMEOUT = ClientTimeout(total=10)
-_INFO_TIMEOUT = ClientTimeout(total=5)
+_REQUEST_TIMEOUT = ClientTimeout(total=5)
+_INFO_TIMEOUT = ClientTimeout(total=3)
+_UNSUPPORTED_METHOD_STATUSES = frozenset(
+    {
+        HTTPStatus.BAD_REQUEST,
+        HTTPStatus.NOT_FOUND,
+        HTTPStatus.METHOD_NOT_ALLOWED,
+    }
+)
 
 
 class PetkitGo2RTCStreamManager:
@@ -136,8 +143,24 @@ class PetkitGo2RTCStreamManager:
         stream_name = self.stream_name(device_id)
         lock = self._locks.setdefault(stream_name, asyncio.Lock())
         async with lock:
-            if await self._async_stream_matches(base_url, stream_name, source):
-                await self._async_migrate_legacy_streams(base_url, camera)
+            streams, transport_error = await self._async_fetch_streams(base_url)
+            if transport_error is not None:
+                LOGGER.warning(
+                    "Failed to reach PetKit go2rtc API for stream %s (%s)",
+                    device_id,
+                    transport_error,
+                )
+                if raise_on_failure:
+                    raise RuntimeError(
+                        f"Failed to reach PetKit go2rtc API for stream {device_id}"
+                        f" ({transport_error})"
+                    )
+                return None
+
+            if self._stream_matches_payload(streams, stream_name, source):
+                await self._async_migrate_legacy_streams(
+                    base_url, camera, streams=streams
+                )
                 return await self.rtsp_url(camera)
 
             methods: tuple[tuple[str, dict[str, str]], ...] = (
@@ -152,15 +175,29 @@ class PetkitGo2RTCStreamManager:
                 status, detail = await self._async_call_api(base_url, method, params)
                 detail_suffix = f" ({detail})" if detail else ""
                 statuses.append(f"{method.upper()}={status}{detail_suffix}")
+                if status == 0:
+                    # Transport error / timeout: avoid burning extra timeouts on other verbs.
+                    break
                 if status in (
                     HTTPStatus.OK,
                     HTTPStatus.CREATED,
                     HTTPStatus.NO_CONTENT,
                 ):
-                    await self._async_migrate_legacy_streams(base_url, camera)
+                    await self._async_migrate_legacy_streams(
+                        base_url, camera, streams=streams
+                    )
                     return await self.rtsp_url(camera)
-                if await self._async_stream_matches(base_url, stream_name, source):
-                    await self._async_migrate_legacy_streams(base_url, camera)
+                if status in _UNSUPPORTED_METHOD_STATUSES:
+                    continue
+                refreshed_streams, verify_error = await self._async_fetch_streams(
+                    base_url
+                )
+                if verify_error is not None:
+                    break
+                if self._stream_matches_payload(refreshed_streams, stream_name, source):
+                    await self._async_migrate_legacy_streams(
+                        base_url, camera, streams=refreshed_streams
+                    )
                     return await self.rtsp_url(camera)
 
             LOGGER.warning(
@@ -191,6 +228,8 @@ class PetkitGo2RTCStreamManager:
         async with lock:
             for params in ({"dst": stream_name}, {"name": stream_name}):
                 status, _ = await self._async_call_api(base_url, "delete", params)
+                if status == 0:
+                    break
                 if status in (HTTPStatus.OK, HTTPStatus.NO_CONTENT):
                     return True
                 if status == HTTPStatus.NOT_FOUND:
@@ -201,14 +240,13 @@ class PetkitGo2RTCStreamManager:
         """Return the normalized go2rtc API base URL."""
         return self.configured_url()
 
-    async def _async_stream_matches(
+    def _stream_matches_payload(
         self,
-        base_url: str,
+        streams: dict[str, dict] | None,
         stream_name: str,
         source: str,
     ) -> bool:
-        """Return whether go2rtc already has the expected producer source."""
-        streams = await self._async_get_streams(base_url)
+        """Return whether a fetched streams payload already has the expected producer source."""
         if streams is None:
             return False
 
@@ -225,8 +263,20 @@ class PetkitGo2RTCStreamManager:
             for producer in producers
         )
 
-    async def _async_get_streams(self, base_url: str) -> dict[str, dict] | None:
-        """Fetch the current go2rtc streams payload."""
+    async def _async_stream_matches(
+        self,
+        base_url: str,
+        stream_name: str,
+        source: str,
+    ) -> bool:
+        """Return whether go2rtc already has the expected producer source."""
+        streams = await self._async_get_streams(base_url)
+        return self._stream_matches_payload(streams, stream_name, source)
+
+    async def _async_fetch_streams(
+        self, base_url: str
+    ) -> tuple[dict[str, dict] | None, str | None]:
+        """Fetch the current go2rtc streams payload and distinguish transport errors."""
         session = self._session_for_base_url(base_url)
         try:
             async with session.get(
@@ -234,15 +284,23 @@ class PetkitGo2RTCStreamManager:
                 timeout=_REQUEST_TIMEOUT,
             ) as response:
                 if response.status != HTTPStatus.OK:
-                    return None
+                    return None, None
                 payload = await response.json()
-        except (ClientError, TimeoutError, ValueError) as err:
+        except (ClientError, TimeoutError) as err:
             LOGGER.debug("Failed to query HA-managed go2rtc streams: %s", err)
-            return None
+            return None, str(err) or type(err).__name__
+        except ValueError as err:
+            LOGGER.debug("Invalid go2rtc streams response: %s", err)
+            return None, None
 
         if not isinstance(payload, dict):
-            return None
-        return payload
+            return None, None
+        return payload, None
+
+    async def _async_get_streams(self, base_url: str) -> dict[str, dict] | None:
+        """Fetch the current go2rtc streams payload."""
+        streams, _ = await self._async_fetch_streams(base_url)
+        return streams
 
     async def _async_call_api(
         self, base_url: str, method: str, params: dict[str, str]
@@ -388,35 +446,48 @@ class PetkitGo2RTCStreamManager:
         )
         return normalized.rstrip("/")
 
-    async def _async_migrate_legacy_streams(self, base_url: str, camera) -> None:
+    async def _async_migrate_legacy_streams(
+        self,
+        base_url: str,
+        camera,
+        *,
+        streams: dict[str, dict] | None = None,
+    ) -> None:
         """Rewrite deprecated stream sources to the canonical shared stream."""
-        streams = await self._async_get_streams(base_url)
+        if streams is None:
+            streams = await self._async_get_streams(base_url)
         if streams is None:
             return
 
         device_id = str(camera.device.id)
         canonical_name = self.stream_name(device_id)
-        canonical_rtsp = await self.rtsp_url(camera)
-        if canonical_rtsp is None:
-            return
-
         deprecated_sources = self._deprecated_sources(camera)
         if not deprecated_sources:
             return
 
-        for stream_name, stream in streams.items():
-            if not self._is_legacy_stream_candidate(
+        legacy_stream_names = [
+            stream_name
+            for stream_name, stream in streams.items()
+            if self._is_legacy_stream_candidate(
                 stream_name,
                 stream,
                 canonical_name,
                 deprecated_sources,
-            ):
-                continue
+            )
+        ]
+        if not legacy_stream_names:
+            return
 
+        canonical_rtsp = await self.rtsp_url(camera)
+        if canonical_rtsp is None:
+            return
+
+        for stream_name in legacy_stream_names:
             if await self._async_update_legacy_stream(
                 base_url,
                 stream_name,
                 canonical_rtsp,
+                streams=streams,
             ):
                 LOGGER.debug(
                     "Migrated legacy go2rtc stream %s for %s to shared source %s",
@@ -448,9 +519,14 @@ class PetkitGo2RTCStreamManager:
         base_url: str,
         stream_name: str,
         canonical_rtsp: str,
+        *,
+        streams: dict[str, dict] | None = None,
     ) -> bool:
         """Point a legacy stream at the canonical shared RTSP source."""
-        if await self._async_stream_matches(base_url, stream_name, canonical_rtsp):
+        if streams is not None:
+            if self._stream_matches_payload(streams, stream_name, canonical_rtsp):
+                return False
+        elif await self._async_stream_matches(base_url, stream_name, canonical_rtsp):
             return False
 
         methods: tuple[tuple[str, dict[str, str]], ...] = (
@@ -460,12 +536,21 @@ class PetkitGo2RTCStreamManager:
         )
         for method, params in methods:
             status, _ = await self._async_call_api(base_url, method, params)
+            if status == 0:
+                break
             if status in (
                 HTTPStatus.OK,
                 HTTPStatus.CREATED,
                 HTTPStatus.NO_CONTENT,
-            ) or await self._async_stream_matches(
-                base_url, stream_name, canonical_rtsp
+            ):
+                return True
+            if status in _UNSUPPORTED_METHOD_STATUSES:
+                continue
+            refreshed_streams, verify_error = await self._async_fetch_streams(base_url)
+            if verify_error is not None:
+                break
+            if self._stream_matches_payload(
+                refreshed_streams, stream_name, canonical_rtsp
             ):
                 return True
         return False

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -28,6 +29,8 @@ from pypetkitapi import (
     WaterFountain,
 )
 
+from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+from homeassistant.core import Event, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -173,6 +176,8 @@ class PetkitMediaUpdateCoordinator(DataUpdateCoordinator):
         self.media_table = {}
         self.delete_after = 0
         self.media_path = Path()
+        self._media_task: asyncio.Task[None] | None = None
+        self._startup_unsub: Callable[[], None] | None = None
         # Load configuration
         self._get_media_config(config_entry.options)
 
@@ -204,50 +209,104 @@ class PetkitMediaUpdateCoordinator(DataUpdateCoordinator):
         self,
     ) -> dict[str, list[MediaFile]]:
         """Update data via library."""
+        if not self.hass.is_running:
+            self._schedule_after_startup()
+            return self.media_table
 
-        self.hass.async_create_task(
-            self._async_update_media_files(self.data_coordinator.current_devices)
-        )
+        self._start_media_update_task()
         return self.media_table
 
-    async def _async_update_media_files(self, devices_lst: set) -> None:
+    def _schedule_after_startup(self) -> None:
+        """Defer initial media sync until Home Assistant has finished starting."""
+        if self._startup_unsub is not None:
+            return
+
+        @callback
+        def _on_ha_started(_event: Event) -> None:
+            self._startup_unsub = None
+            self._start_media_update_task()
+
+        self._startup_unsub = self.hass.bus.async_listen_once(
+            EVENT_HOMEASSISTANT_STARTED, _on_ha_started
+        )
+        self.config_entry.async_on_unload(self._cancel_startup_listener)
+
+    @callback
+    def _cancel_startup_listener(self) -> None:
+        """Cancel pending startup listener on entry unload."""
+        if self._startup_unsub is not None:
+            self._startup_unsub()
+            self._startup_unsub = None
+
+    def _start_media_update_task(self) -> None:
+        """Launch media download/scan in a background task without overlapping runs."""
+        if self._media_task is not None and not self._media_task.done():
+            LOGGER.debug("Media update task is already running, skipping")
+            return
+        task = self.config_entry.async_create_background_task(
+            self.hass,
+            self._async_update_media_files(list(self.data_coordinator.current_devices)),
+            "petkit_media_update",
+        )
+        self._media_task = task
+        task.add_done_callback(self._clear_media_task)
+
+    @callback
+    def _clear_media_task(self, task: asyncio.Task[None]) -> None:
+        """Drop reference to the completed media task."""
+        if self._media_task is task:
+            self._media_task = None
+
+    async def _async_update_media_files(
+        self, devices_lst: list[int] | set[int]
+    ) -> None:
         """Update media files."""
         client = self.config_entry.runtime_data.client
 
-        for device in devices_lst:
-            if not hasattr(client.petkit_entities[device], "medias"):
-                LOGGER.debug("Device id = %s does not support medias", device)
-                continue
+        try:
+            for device in devices_lst:
+                entity = client.petkit_entities.get(device)
+                if entity is None or not hasattr(entity, "medias"):
+                    LOGGER.debug("Device id = %s does not support medias", device)
+                    continue
 
-            media_lst = client.petkit_entities[device].medias
+                media_lst = entity.medias
 
-            if not media_lst:
-                LOGGER.debug("No medias found for device id = %s", device)
-                continue
+                if not media_lst:
+                    LOGGER.debug("No medias found for device id = %s", device)
+                    continue
 
-            LOGGER.debug("Gathering medias files onto disk for device id = %s", device)
-            await client.media_manager.gather_all_media_from_disk(
-                self.media_path, device
-            )
-            to_dl = await client.media_manager.list_missing_files(
-                media_lst, self.media_type, self.event_type
-            )
-
-            dl_mgt = DownloadDecryptMedia(self.media_path, client)
-            for media in to_dl:
-                await dl_mgt.download_file(media, self.media_type)
-            LOGGER.debug(
-                "Downloaded all medias for device id = %s is OK (got %s files to download)",
-                device,
-                len(to_dl),
-            )
-            self.media_table[device] = deepcopy(
-                await client.media_manager.gather_all_media_from_disk(
+                LOGGER.debug(
+                    "Gathering medias files onto disk for device id = %s", device
+                )
+                disk_media = await client.media_manager.gather_all_media_from_disk(
                     self.media_path, device
                 )
-            )
-        LOGGER.debug("Update media files finished for all devices")
-        await self._async_delete_old_media()
+                to_dl = await client.media_manager.list_missing_files(
+                    media_lst, self.media_type, self.event_type
+                )
+
+                if to_dl:
+                    dl_mgt = DownloadDecryptMedia(self.media_path, client)
+                    for media in to_dl:
+                        await dl_mgt.download_file(media, self.media_type)
+                    disk_media = await client.media_manager.gather_all_media_from_disk(
+                        self.media_path, device
+                    )
+
+                LOGGER.debug(
+                    "Downloaded all medias for device id = %s is OK (got %s files to download)",
+                    device,
+                    len(to_dl),
+                )
+                self.media_table[device] = deepcopy(disk_media)
+            LOGGER.debug("Update media files finished for all devices")
+            await self._async_delete_old_media()
+            self.async_set_updated_data(self.media_table)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            LOGGER.exception("Failed to update Petkit media files")
 
     async def _async_delete_old_media(self) -> None:
         """Delete old media files based on the retention policy."""
@@ -257,31 +316,32 @@ class PetkitMediaUpdateCoordinator(DataUpdateCoordinator):
 
         retention_date = datetime.now() - timedelta(days=self.delete_after)
 
-        for device_id in self.data_coordinator.current_devices:
+        for device_id in list(self.data_coordinator.current_devices):
             device_media_path = self.media_path / str(device_id)
             if not await aiofiles.os.path.exists(str(device_media_path)):
                 continue
 
-            def list_directory(path):
-                return list(path.iterdir())
+            def list_date_directories(path: Path) -> list[Path]:
+                return [entry for entry in path.iterdir() if entry.is_dir()]
 
             try:
-                date_dirs = await asyncio.to_thread(list_directory, device_media_path)
+                date_dirs = await asyncio.to_thread(
+                    list_date_directories, device_media_path
+                )
             except FileNotFoundError:
                 LOGGER.warning("Device media path not found: %s", device_media_path)
                 continue
 
             for date_dir in date_dirs:
-                if date_dir.is_dir():
-                    try:
-                        dir_date = datetime.strptime(date_dir.name, "%Y%m%d")
-                        if dir_date < retention_date:
-                            LOGGER.debug("Deleting old media files in %s", date_dir)
-                            await asyncio.to_thread(shutil.rmtree, date_dir)
-                    except ValueError:
-                        LOGGER.warning(
-                            "Invalid date format in directory name: %s", date_dir.name
-                        )
+                try:
+                    dir_date = datetime.strptime(date_dir.name, "%Y%m%d")
+                    if dir_date < retention_date:
+                        LOGGER.debug("Deleting old media files in %s", date_dir)
+                        await asyncio.to_thread(shutil.rmtree, date_dir)
+                except ValueError:
+                    LOGGER.warning(
+                        "Invalid date format in directory name: %s", date_dir.name
+                    )
 
 
 class PetkitBluetoothUpdateCoordinator(DataUpdateCoordinator):
@@ -301,42 +361,101 @@ class PetkitBluetoothUpdateCoordinator(DataUpdateCoordinator):
         self.config = config_entry
         self.data_coordinator = data_coordinator
         self.last_update_timestamps = {}
+        self._ble_tasks: dict[int, asyncio.Task[bool]] = {}
+        self._startup_unsub: Callable[[], None] | None = None
 
     async def _async_update_data(
         self,
     ) -> dict[int, Any]:
         """Update data via connecting to bluetooth (over API)."""
-        updated_fountain = {}
-
         if not self.config.options.get(BT_SECTION, {}).get(
             CONF_BLE_RELAY_ENABLED, DEFAULT_BLUETOOTH_RELAY
         ):
             LOGGER.debug("BLE relay is disabled by configuration")
-            return updated_fountain
+            return {}
 
-        LOGGER.debug("Update bluetooth connection for all fountains")
-        for device_id in self.data_coordinator.current_devices:
-            device = self.config.runtime_data.client.petkit_entities.get(device_id)
-            if isinstance(device, WaterFountain):
-                LOGGER.debug(
-                    f"Updating bluetooth connection for device id = {device_id}"
-                )
-                self.hass.async_create_task(
-                    self._async_update_bluetooth_connection(device_id)
-                )
+        if not self.hass.is_running:
+            self._schedule_after_startup()
+            return self.last_update_timestamps
+
+        self._start_bluetooth_update_tasks()
         return self.last_update_timestamps
 
-    async def _async_update_bluetooth_connection(self, device_id: str) -> bool:
-        """Update bluetooth connection."""
-        if await self.config.runtime_data.client.bluetooth_manager.open_ble_connection(
-            device_id
-        ):
-            await asyncio.sleep(5)
-            await self.config.runtime_data.client.bluetooth_manager.close_ble_connection(
-                device_id
+    def _schedule_after_startup(self) -> None:
+        """Defer initial BLE relay connections until Home Assistant has finished starting."""
+        if self._startup_unsub is not None:
+            return
+
+        @callback
+        def _on_ha_started(_event: Event) -> None:
+            self._startup_unsub = None
+            self._start_bluetooth_update_tasks()
+
+        self._startup_unsub = self.hass.bus.async_listen_once(
+            EVENT_HOMEASSISTANT_STARTED, _on_ha_started
+        )
+        self.config.async_on_unload(self._cancel_startup_listener)
+
+    @callback
+    def _cancel_startup_listener(self) -> None:
+        """Cancel pending startup listener on entry unload."""
+        if self._startup_unsub is not None:
+            self._startup_unsub()
+            self._startup_unsub = None
+
+    def _start_bluetooth_update_tasks(self) -> None:
+        """Schedule per-fountain BLE relay updates in background tasks."""
+        LOGGER.debug("Update bluetooth connection for all fountains")
+        for device_id in list(self.data_coordinator.current_devices):
+            device = self.config.runtime_data.client.petkit_entities.get(device_id)
+            if not isinstance(device, WaterFountain):
+                continue
+            existing_task = self._ble_tasks.get(device_id)
+            if existing_task is not None and not existing_task.done():
+                LOGGER.debug(
+                    "Bluetooth connection update already running for device id = %s",
+                    device_id,
+                )
+                continue
+            LOGGER.debug(
+                "Updating bluetooth connection for device id = %s", device_id
             )
-            LOGGER.debug("Bluetooth connection for device id = %s is OK", device_id)
-            self.last_update_timestamps[device_id] = datetime.now(UTC)
-            return True
-        LOGGER.debug("Bluetooth connection for device id = %s failed", device_id)
+            task = self.config.async_create_background_task(
+                self.hass,
+                self._async_update_bluetooth_connection(device_id),
+                f"petkit_ble_update_{device_id}",
+            )
+            self._ble_tasks[device_id] = task
+            task.add_done_callback(
+                lambda done_task, dev_id=device_id: self._clear_ble_task(
+                    dev_id, done_task
+                )
+            )
+
+    @callback
+    def _clear_ble_task(self, device_id: int, task: asyncio.Task[bool]) -> None:
+        """Drop reference to a completed per-device BLE task."""
+        if self._ble_tasks.get(device_id) is task:
+            self._ble_tasks.pop(device_id, None)
+
+    async def _async_update_bluetooth_connection(self, device_id: int) -> bool:
+        """Update bluetooth connection."""
+        bt_manager = self.config.runtime_data.client.bluetooth_manager
+        try:
+            if await bt_manager.open_ble_connection(device_id):
+                await asyncio.sleep(5)
+                await bt_manager.close_ble_connection(device_id)
+                LOGGER.debug("Bluetooth connection for device id = %s is OK", device_id)
+                self.last_update_timestamps[device_id] = datetime.now(UTC)
+                self.async_set_updated_data(dict(self.last_update_timestamps))
+                return True
+            LOGGER.debug("Bluetooth connection for device id = %s failed", device_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001
+            LOGGER.debug(
+                "Bluetooth connection for device id = %s failed with error: %s",
+                device_id,
+                err,
+            )
         return False

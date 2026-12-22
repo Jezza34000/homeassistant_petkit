@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import time as dt_time, timedelta
+import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -437,6 +438,7 @@ async def async_setup_entry(
     entry: PetkitConfigEntry,
 ) -> bool:
     """Set up this integration using UI."""
+    setup_start = time.monotonic()
 
     # Register API views once (idempotent — HA deduplicates by name)
     hass.http.register_view(PetkitDirectWhepProxyView())
@@ -521,7 +523,11 @@ async def async_setup_entry(
     )
 
     entry.runtime_data.mqtt_listener = mqtt_listener
-    await mqtt_listener.async_start()
+    entry.async_create_background_task(
+        hass,
+        mqtt_listener.async_start(),
+        "petkit_mqtt_start",
+    )
 
     # Notifications
     enabled_notifications = entry.options.get(NOTIFICATION_SECTION, {}).get(
@@ -616,6 +622,11 @@ async def async_setup_entry(
             schema=SERVICE_SCHEDULED_FEED_SCHEMA,
         )
 
+    LOGGER.debug(
+        "Petkit setup for entry %s finished in %.2fs",
+        entry.entry_id,
+        time.monotonic() - setup_start,
+    )
     return True
 
 

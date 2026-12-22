@@ -14,6 +14,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
+from functools import lru_cache
 import hashlib
 import hmac
 import json
@@ -68,15 +69,14 @@ vdJBtXCj3phpfuf56VwKxoxEVR818GqPAHnz9oVvye4sQqBp/2ynrKFxZKUaJtk0
 -----END CERTIFICATE-----"""
 
 
-def _create_mqtt_ssl_context() -> ssl.SSLContext:
-    """Create a secure SSL context for the Petkit IoT MQTT connection."""
+@lru_cache(maxsize=1)
+def _get_mqtt_ssl_context() -> ssl.SSLContext:
+    """Create and cache a secure SSL context for the Petkit IoT MQTT connection."""
     ssl_context = ssl.create_default_context()
     ssl_context.load_verify_locations(cadata=_ALIYUN_IOT_ROOT_CA)
     ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
     return ssl_context
 
-
-_SSL_CONTEXT = _create_mqtt_ssl_context()
 
 _HOST_PORT_RE = re.compile(r"^(?P<host>.+?)(?::(?P<port>\d+))?$")
 _SCHEME_RE = re.compile(r"^(?:tcp|ssl|mqtt|mqtts|tls)://", re.IGNORECASE)
@@ -304,9 +304,15 @@ class PetkitIotMqttListener:
 
         try:
             iot = await self.client.get_iot_mqtt_config()
+        except asyncio.CancelledError:
+            self._started = False
+            raise
         except Exception as err:  # noqa: BLE001
             LOGGER.warning("Failed to fetch Petkit IoT MQTT config: %s", err)
             self._connection_status = MqttConnectionStatus.FAILED
+            return
+
+        if not self._started:
             return
 
         if not (
@@ -321,6 +327,15 @@ class PetkitIotMqttListener:
         except ValueError as err:
             LOGGER.warning("Invalid host %r: %s", iot.mqtt_host, err)
             self._connection_status = MqttConnectionStatus.FAILED
+            return
+
+        try:
+            ssl_context = await self.hass.async_add_executor_job(_get_mqtt_ssl_context)
+        except asyncio.CancelledError:
+            self._started = False
+            raise
+
+        if not self._started:
             return
 
         self._petkit_device_name = iot.device_name
@@ -342,7 +357,7 @@ class PetkitIotMqttListener:
             clean_session=False,
             protocol=mqtt.MQTTv311,
         )
-        paho_client.tls_set_context(_SSL_CONTEXT)
+        paho_client.tls_set_context(ssl_context)
         paho_client.username_pw_set(mqtt_username, mqtt_password)
         paho_client.will_set(
             f"{base}/update", payload='{"status":"offline"}', qos=0, retain=False
@@ -414,18 +429,23 @@ class PetkitIotMqttListener:
         if client is None:
             return
 
+        await self.hass.async_add_executor_job(self._stop_paho_client, client)
+
+        self._connection_status = MqttConnectionStatus.DISCONNECTED
+        LOGGER.debug("Listener stopped")
+
+    @staticmethod
+    def _stop_paho_client(client) -> None:
+        """Disconnect and stop the paho network thread in an executor."""
         try:
             client.disconnect()
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001
             LOGGER.debug("Disconnect raised: %s", err, exc_info=True)
 
         try:
             client.loop_stop()
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001
             LOGGER.debug("Loop_stop raised: %s", err, exc_info=True)
-
-        self._connection_status = MqttConnectionStatus.DISCONNECTED
-        LOGGER.debug("Listener stopped")
 
     def _on_connect(self, client, userdata, flags, reason_code, properties) -> None:
         """Handle connect callback."""
@@ -476,7 +496,17 @@ class PetkitIotMqttListener:
         """Handle a MQTT message."""
         topic = getattr(message, "topic", None)
         payload = getattr(message, "payload", b"")
-        self.hass.add_job(self.async_handle_message, topic, payload)
+        self.hass.loop.call_soon_threadsafe(
+            self._schedule_handle_message, topic, payload
+        )
+
+    def _schedule_handle_message(self, topic: str | None, payload: bytes) -> None:
+        """Schedule incoming message handling as a background task on the HA loop."""
+        if not self._started:
+            return
+        self.hass.async_create_background_task(
+            self.async_handle_message(topic, payload), "petkit mqtt message"
+        )
 
     async def async_handle_message(self, topic: str | None, payload: bytes) -> None:
         """Handle an incoming MQTT message on the HA event loop thread."""
