@@ -8,6 +8,7 @@ from datetime import timedelta
 from http import HTTPStatus
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
+import aiohttp
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
 from homeassistant.components.go2rtc.const import HA_MANAGED_URL
@@ -23,6 +24,9 @@ _HA_MANAGED_URL_ALIASES = {
     HA_MANAGED_URL,
     "http://127.0.0.1:11984/",
 }
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_AUTH_QUERY_PARAMS = {"authSig", "token"}
+_UNIX_CONNECTOR_TYPE = getattr(aiohttp, "UnixConnector", None)
 _SIGN_EXPIRATION = timedelta(days=365)
 _GO2RTC_API_PATH = "api/streams"
 _REQUEST_TIMEOUT = ClientTimeout(total=10)
@@ -37,6 +41,7 @@ class PetkitGo2RTCStreamManager:
         self.hass = hass
         self._locks: dict[str, asyncio.Lock] = {}
         self._server_info: dict[str, dict] = {}
+        self._registered_local_server_ids: dict[str, str] = {}
 
     @property
     def _session(self) -> ClientSession:
@@ -90,21 +95,27 @@ class PetkitGo2RTCStreamManager:
         return f"{rtsp_base}/{self.stream_name(str(camera.device.id))}"
 
     def internal_webrtc_source(self, target) -> str | None:
-        """Return the signed HA WHEP source URL consumed by the shared go2rtc."""
+        """Return the HA WHEP source URL consumed by the shared go2rtc."""
         camera = self._resolve_camera(target)
         if camera is None:
             return None
 
+        device_id = str(camera.device.id)
+        base_url = self.configured_url()
         source_base_url = self._ha_source_base_url()
+        if base_url is not None and self._should_use_local_whep_server(
+            base_url, source_base_url
+        ):
+            local_server = self.hass.data.get(DOMAIN, {}).get("local_whep_server")
+            if local_server is not None and (
+                local_source := local_server.webrtc_source(device_id)
+            ):
+                return local_source
+
         if source_base_url is None:
             return None
 
-        signed_path = async_sign_path(
-            self.hass,
-            f"/api/petkit/whep_upstream/{camera.device.id}",
-            _SIGN_EXPIRATION,
-        )
-        return f"webrtc:{source_base_url}{signed_path}"
+        return self._signed_ha_webrtc_source(device_id, source_base_url)
 
     async def async_ensure_stream(
         self,
@@ -121,7 +132,9 @@ class PetkitGo2RTCStreamManager:
         if base_url is None:
             return None
 
-        source = self.internal_webrtc_source(camera)
+        source, local_server_id = await self._async_internal_webrtc_source(
+            camera, base_url
+        )
         if source is None:
             message = (
                 f"PetKit go2rtc stream {camera.device.id} unavailable:"
@@ -136,7 +149,13 @@ class PetkitGo2RTCStreamManager:
         stream_name = self.stream_name(device_id)
         lock = self._locks.setdefault(stream_name, asyncio.Lock())
         async with lock:
-            if await self._async_stream_matches(base_url, stream_name, source):
+            local_server_matches = (
+                local_server_id is None
+                or self._registered_local_server_ids.get(stream_name) == local_server_id
+            )
+            if local_server_matches and await self._async_stream_matches(
+                base_url, stream_name, source
+            ):
                 await self._async_migrate_legacy_streams(base_url, camera)
                 return await self.rtsp_url(camera)
 
@@ -157,9 +176,11 @@ class PetkitGo2RTCStreamManager:
                     HTTPStatus.CREATED,
                     HTTPStatus.NO_CONTENT,
                 ):
+                    self._record_registered_local_server(stream_name, local_server_id)
                     await self._async_migrate_legacy_streams(base_url, camera)
                     return await self.rtsp_url(camera)
                 if await self._async_stream_matches(base_url, stream_name, source):
+                    self._record_registered_local_server(stream_name, local_server_id)
                     await self._async_migrate_legacy_streams(base_url, camera)
                     return await self.rtsp_url(camera)
 
@@ -189,6 +210,7 @@ class PetkitGo2RTCStreamManager:
         stream_name = self.stream_name(device_id)
         lock = self._locks.setdefault(stream_name, asyncio.Lock())
         async with lock:
+            self._registered_local_server_ids.pop(stream_name, None)
             for params in ({"dst": stream_name}, {"name": stream_name}):
                 status, _ = await self._async_call_api(base_url, "delete", params)
                 if status in (HTTPStatus.OK, HTTPStatus.NO_CONTENT):
@@ -322,6 +344,93 @@ class PetkitGo2RTCStreamManager:
                 return url.rstrip("/")
         return None
 
+    def _signed_ha_webrtc_source(self, device_id: str, source_base_url: str) -> str:
+        """Return the signed HA WHEP source URL for one device."""
+        signed_path = async_sign_path(
+            self.hass,
+            f"/api/petkit/whep_upstream/{device_id}",
+            _SIGN_EXPIRATION,
+        )
+        return f"webrtc:{source_base_url}{signed_path}"
+
+    def _is_local_go2rtc(self, base_url: str) -> bool:
+        """Return whether go2rtc shares the local loopback interface with HA."""
+        normalized = self._normalize_url(base_url)
+        managed_aliases = {
+            self._normalize_url(alias) for alias in _HA_MANAGED_URL_ALIASES if alias
+        }
+        if normalized in managed_aliases:
+            return True
+
+        if urlsplit(normalized).hostname in _LOOPBACK_HOSTS:
+            return True
+
+        session = self._session_for_base_url(base_url)
+        connector = getattr(session, "connector", None)
+        return _UNIX_CONNECTOR_TYPE is not None and isinstance(
+            connector, _UNIX_CONNECTOR_TYPE
+        )
+
+    def _uses_ha_https(self, ha_base_url: str | None) -> bool:
+        """Return whether reaching Home Assistant's HTTP server uses HTTPS."""
+        if ha_base_url is not None and urlsplit(ha_base_url).scheme == "https":
+            return True
+        api_config = getattr(getattr(self.hass, "config", None), "api", None)
+        return bool(getattr(api_config, "use_ssl", False))
+
+    def _should_use_local_whep_server(
+        self, base_url: str, ha_base_url: str | None
+    ) -> bool:
+        """Return whether a loopback plain-HTTP WHEP server should be used."""
+        return self._is_local_go2rtc(base_url) and (
+            ha_base_url is None or self._uses_ha_https(ha_base_url)
+        )
+
+    async def _async_local_whep_source(
+        self, device_id: str
+    ) -> tuple[str | None, str | None]:
+        """Start the loopback WHEP server if needed and return its source URL."""
+        from .whep_proxy import get_local_whep_server
+
+        local_server = get_local_whep_server(self.hass)
+        try:
+            await local_server.async_ensure_started()
+        except (OSError, RuntimeError) as err:
+            LOGGER.warning(
+                "Failed to start local PetKit loopback WHEP server for %s: %s",
+                device_id,
+                err,
+            )
+            return None, None
+
+        return local_server.webrtc_source(device_id), local_server.server_id
+
+    async def _async_internal_webrtc_source(
+        self, camera, base_url: str
+    ) -> tuple[str | None, str | None]:
+        """Resolve the WHEP source URL and optional local server ID for go2rtc."""
+        device_id = str(camera.device.id)
+        ha_source_base_url = self._ha_source_base_url()
+
+        if self._should_use_local_whep_server(base_url, ha_source_base_url):
+            local_source, server_id = await self._async_local_whep_source(device_id)
+            if local_source is not None:
+                return local_source, server_id
+
+        if ha_source_base_url is None:
+            return None, None
+
+        return self._signed_ha_webrtc_source(device_id, ha_source_base_url), None
+
+    def _record_registered_local_server(
+        self, stream_name: str, local_server_id: str | None
+    ) -> None:
+        """Track which loopback server instance is registered for one stream."""
+        if local_server_id is None:
+            self._registered_local_server_ids.pop(stream_name, None)
+        else:
+            self._registered_local_server_ids[stream_name] = local_server_id
+
     def _resolve_camera(self, target):
         """Resolve a camera entity from a camera object or device id."""
         if hasattr(target, "device") and hasattr(target, "coordinator"):
@@ -373,7 +482,7 @@ class PetkitGo2RTCStreamManager:
             [
                 (key, value)
                 for key, value in parse_qsl(parts.query, keep_blank_values=True)
-                if key != "authSig"
+                if key not in _AUTH_QUERY_PARAMS
             ],
             doseq=True,
         )
