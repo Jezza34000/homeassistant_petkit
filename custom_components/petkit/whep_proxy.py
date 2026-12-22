@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import contextlib
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -18,6 +19,7 @@ from homeassistant.auth import jwt_wrapper
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.components.http.auth import DATA_SIGN_SECRET, SIGN_QUERY_PARAM
 from homeassistant.components.http.const import KEY_HASS_REFRESH_TOKEN_ID, KEY_HASS_USER
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .agora_rtm import AgoraRTMSignaling
@@ -541,6 +543,252 @@ def _parse_trickle_candidates(sdp_fragment: str) -> list[RTCIceCandidateInit]:
     return candidates
 
 
+async def _handle_upstream_whep_post(
+    hass,
+    request: web.Request,
+    device_id: str,
+    *,
+    location_query: str = "",
+) -> web.Response:
+    """Process one internal WHEP POST offer and return the Agora SDP answer."""
+    cameras = hass.data.get(DOMAIN, {}).get("cameras", {})
+    camera = cameras.get(device_id)
+    if camera is None:
+        return web.Response(status=404, text="Camera not found")
+
+    offer_sdp = await request.text()
+    if not offer_sdp or not offer_sdp.strip():
+        return web.Response(status=400, text="Empty SDP offer")
+
+    try:
+        session_id, answer_sdp = await _get_upstream_manager(hass).create_session(
+            camera, offer_sdp
+        )
+    except (OSError, RuntimeError, ValueError) as err:
+        LOGGER.error("go2rtc upstream WHEP failed for %s: %s", device_id, err)
+        return web.Response(status=502, text=str(err))
+
+    return web.Response(
+        status=201,
+        text=answer_sdp,
+        content_type="application/sdp",
+        headers={"Location": f"{request.path}/{session_id}{location_query}"},
+    )
+
+
+async def _handle_upstream_whep_patch(
+    hass,
+    request: web.Request,
+    device_id: str,
+    session_id: str,
+) -> web.Response:
+    """Process trickled ICE candidates for one active upstream WHEP session."""
+    body = await request.text()
+    if not await _get_upstream_manager(hass).add_session_candidates(
+        device_id,
+        session_id,
+        body,
+    ):
+        return web.Response(status=404, text="No active upstream WHEP session")
+    return web.Response(status=204)
+
+
+async def _handle_upstream_whep_delete(hass, device_id: str) -> web.Response:
+    """Tear down the active upstream WHEP session for one device."""
+    if not await _get_upstream_manager(hass).close_session(device_id):
+        return web.Response(status=404, text="No active upstream WHEP session")
+    return web.Response(status=200, text="Session closed")
+
+
+class PetkitLocalWhepServer:
+    """Loopback plain-HTTP WHEP server for local go2rtc instances.
+
+    When Home Assistant serves HTTPS directly (for example with a self-signed
+    certificate), Go's TLS client inside go2rtc rejects the untrusted
+    certificate on ``webrtc:https://...`` upstream URLs. Binding a dedicated
+    ephemeral HTTP endpoint strictly on ``127.0.0.1`` lets a co-located go2rtc
+    instance negotiate WHEP locally without TLS errors while keeping the
+    endpoint unreachable from external networks.
+    """
+
+    def __init__(self, hass) -> None:
+        """Initialize loopback WHEP server state."""
+        self._hass = hass
+        self._lock = asyncio.Lock()
+        self._runner: web.AppRunner | None = None
+        self._base_url: str | None = None
+        self._token: str | None = None
+        self._server_id: str | None = None
+        self._unsub_stop: Callable[[], None] | None = None
+
+    @property
+    def base_url(self) -> str | None:
+        """Return the loopback HTTP base URL while running."""
+        return self._base_url
+
+    @property
+    def server_id(self) -> str | None:
+        """Return the opaque identifier for the currently running server instance."""
+        return self._server_id
+
+    def upstream_url(self, device_id: str) -> str | None:
+        """Return the authenticated loopback WHEP URL for one device."""
+        if self._base_url is None or self._token is None:
+            return None
+        return (
+            f"{self._base_url}/api/petkit/whep_upstream/{device_id}"
+            f"?token={self._token}"
+        )
+
+    def webrtc_source(self, device_id: str) -> str | None:
+        """Return the go2rtc ``webrtc:`` producer URL for one device."""
+        url = self.upstream_url(device_id)
+        return f"webrtc:{url}" if url is not None else None
+
+    async def async_ensure_started(self) -> str:
+        """Start the loopback server on an ephemeral port if not already running."""
+        async with self._lock:
+            if self._base_url is not None:
+                return self._base_url
+
+            app = web.Application()
+            app.router.add_post(
+                "/api/petkit/whep_upstream/{device_id}",
+                self._handle_post,
+            )
+            app.router.add_patch(
+                "/api/petkit/whep_upstream/{device_id}/{session_id}",
+                self._handle_patch,
+            )
+            app.router.add_delete(
+                "/api/petkit/whep_upstream/{device_id}/{session_id}",
+                self._handle_delete,
+            )
+
+            runner = web.AppRunner(app, access_log=None)
+            await runner.setup()
+            try:
+                site = web.TCPSite(runner, host="127.0.0.1", port=0)
+                await site.start()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    await runner.cleanup()
+                raise
+
+            addresses = runner.addresses
+            if not addresses:
+                with contextlib.suppress(Exception):
+                    await runner.cleanup()
+                raise RuntimeError(
+                    "Local PetKit WHEP server started without a bound address"
+                )
+            host, port = addresses[0][:2]
+
+            self._runner = runner
+            self._base_url = f"http://{host}:{port}"
+            self._token = secrets.token_urlsafe(32)
+            self._server_id = secrets.token_hex(8)
+
+            bus = getattr(self._hass, "bus", None)
+            if bus is not None and hasattr(bus, "async_listen_once"):
+
+                async def _async_handle_stop(_event) -> None:
+                    await self._async_stop(unsubscribe=False)
+
+                self._unsub_stop = bus.async_listen_once(
+                    EVENT_HOMEASSISTANT_STOP,
+                    _async_handle_stop,
+                )
+
+            LOGGER.debug(
+                "Started local PetKit loopback WHEP server on %s", self._base_url
+            )
+            return self._base_url
+
+    async def async_stop(self) -> None:
+        """Stop the loopback HTTP server if running."""
+        await self._async_stop(unsubscribe=True)
+
+    async def _async_stop(self, *, unsubscribe: bool) -> None:
+        """Stop the loopback HTTP server and optionally cancel the stop listener."""
+        async with self._lock:
+            unsub = self._unsub_stop
+            self._unsub_stop = None
+            if unsubscribe and unsub is not None:
+                with contextlib.suppress(ValueError, KeyError):
+                    unsub()
+
+            runner = self._runner
+            self._runner = None
+            self._base_url = None
+            self._token = None
+            self._server_id = None
+
+            if runner is not None:
+                await runner.cleanup()
+                LOGGER.debug("Stopped local PetKit loopback WHEP server")
+
+    def _check_token(self, request: web.Request) -> web.Response | None:
+        """Validate the per-instance token on loopback WHEP requests."""
+        expected = self._token
+        provided = request.query.get("token")
+        if (
+            not expected
+            or not provided
+            or not secrets.compare_digest(provided, expected)
+        ):
+            return web.Response(status=401, text="Authentication required")
+        return None
+
+    async def _handle_post(self, request: web.Request) -> web.Response:
+        """Handle loopback WHEP SDP offer."""
+        auth_error = self._check_token(request)
+        if auth_error is not None:
+            return auth_error
+
+        device_id = request.match_info["device_id"]
+        return await _handle_upstream_whep_post(
+            self._hass,
+            request,
+            device_id,
+            location_query=f"?token={self._token}",
+        )
+
+    async def _handle_patch(self, request: web.Request) -> web.Response:
+        """Handle loopback WHEP trickled ICE candidates."""
+        auth_error = self._check_token(request)
+        if auth_error is not None:
+            return auth_error
+
+        return await _handle_upstream_whep_patch(
+            self._hass,
+            request,
+            request.match_info["device_id"],
+            request.match_info["session_id"],
+        )
+
+    async def _handle_delete(self, request: web.Request) -> web.Response:
+        """Handle loopback WHEP session teardown."""
+        auth_error = self._check_token(request)
+        if auth_error is not None:
+            return auth_error
+
+        return await _handle_upstream_whep_delete(
+            self._hass,
+            request.match_info["device_id"],
+        )
+
+
+def get_local_whep_server(hass) -> PetkitLocalWhepServer:
+    """Return the shared loopback HTTP WHEP server for local go2rtc."""
+    domain_data = hass.data.setdefault(DOMAIN, {})
+    server = domain_data.get("local_whep_server")
+    if server is None:
+        server = PetkitLocalWhepServer(hass)
+        domain_data["local_whep_server"] = server
+    return server
+
+
 async def async_cleanup_whep_proxy_sessions(hass) -> None:
     """Close all active WHEP proxy state."""
     proxy_manager = hass.data.get(DOMAIN, {}).pop("whep_proxy_manager", None)
@@ -550,6 +798,10 @@ async def async_cleanup_whep_proxy_sessions(hass) -> None:
     upstream_manager = hass.data.get(DOMAIN, {}).pop("whep_upstream_manager", None)
     if upstream_manager is not None:
         await upstream_manager.close_all()
+
+    local_whep_server = hass.data.get(DOMAIN, {}).pop("local_whep_server", None)
+    if local_whep_server is not None:
+        await local_whep_server.async_stop()
 
 
 class PetkitUpstreamWhepView(HomeAssistantView):
@@ -565,30 +817,7 @@ class PetkitUpstreamWhepView(HomeAssistantView):
         if auth_error is not None:
             return auth_error
 
-        hass = request.app["hass"]
-        cameras = hass.data.get(DOMAIN, {}).get("cameras", {})
-        camera = cameras.get(device_id)
-        if camera is None:
-            return web.Response(status=404, text="Camera not found")
-
-        offer_sdp = await request.text()
-        if not offer_sdp or not offer_sdp.strip():
-            return web.Response(status=400, text="Empty SDP offer")
-
-        try:
-            session_id, answer_sdp = await _get_upstream_manager(hass).create_session(
-                camera, offer_sdp
-            )
-        except (OSError, RuntimeError, ValueError) as err:
-            LOGGER.error("go2rtc upstream WHEP failed for %s: %s", device_id, err)
-            return web.Response(status=502, text=str(err))
-
-        return web.Response(
-            status=201,
-            text=answer_sdp,
-            content_type="application/sdp",
-            headers={"Location": f"{request.path}/{session_id}"},
-        )
+        return await _handle_upstream_whep_post(request.app["hass"], request, device_id)
 
 
 class PetkitUpstreamWhepSessionView(HomeAssistantView):
@@ -609,14 +838,12 @@ class PetkitUpstreamWhepSessionView(HomeAssistantView):
         if auth_error is not None:
             return auth_error
 
-        body = await request.text()
-        if not await _get_upstream_manager(request.app["hass"]).add_session_candidates(
+        return await _handle_upstream_whep_patch(
+            request.app["hass"],
+            request,
             device_id,
             session_id,
-            body,
-        ):
-            return web.Response(status=404, text="No active upstream WHEP session")
-        return web.Response(status=204)
+        )
 
     async def delete(
         self,
@@ -629,12 +856,7 @@ class PetkitUpstreamWhepSessionView(HomeAssistantView):
         if auth_error is not None:
             return auth_error
 
-        if not await _get_upstream_manager(request.app["hass"]).close_session(
-            device_id
-        ):
-            return web.Response(status=404, text="No active upstream WHEP session")
-
-        return web.Response(status=200, text="Session closed")
+        return await _handle_upstream_whep_delete(request.app["hass"], device_id)
 
 
 class PetkitDirectWhepProxyView(HomeAssistantView):
