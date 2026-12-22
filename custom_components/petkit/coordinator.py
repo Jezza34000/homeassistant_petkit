@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import shutil
@@ -12,10 +14,12 @@ from typing import Any
 
 import aiofiles
 import aiofiles.os
+import aiohttp
 from pypetkitapi import (
     DownloadDecryptMedia,
     Feeder,
     Litter,
+    MediaCloud,
     MediaFile,
     MediaType,
     Pet,
@@ -23,10 +27,17 @@ from pypetkitapi import (
     PetkitRegionalServerNotFoundError,
     PetkitSessionError,
     PetkitSessionExpiredError,
+    PetkitTimeoutError,
     Purifier,
     PypetkitError,
     RecordType,
     WaterFountain,
+)
+from pypetkitapi.const import RecordTypeLST
+from pypetkitapi.exceptions import (
+    PetkitAuthenticationError,
+    PetkitInvalidHTTPResponseCodeError,
+    PetkitServerBusyError,
 )
 
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
@@ -39,6 +50,7 @@ from .const import (
     BT_SECTION,
     CONF_BLE_RELAY_ENABLED,
     CONF_DELETE_AFTER,
+    CONF_FREE_TIER_VIDEO,
     CONF_MEDIA_DL_IMAGE,
     CONF_MEDIA_DL_VIDEO,
     CONF_MEDIA_EV_TYPE,
@@ -48,14 +60,112 @@ from .const import (
     DEFAULT_DL_IMAGE,
     DEFAULT_DL_VIDEO,
     DEFAULT_EVENTS,
+    DEFAULT_FREE_TIER_VIDEO,
     DEFAULT_MEDIA_PATH,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    FREE_TIER_VIDEO_MAX_ATTEMPTS,
     LOGGER,
     MEDIA_SECTION,
     SCAN_INTERVAL_FAST,
     SCAN_INTERVAL_SLOW,
 )
+
+# Media entries that hold an image only but share their event's event id.
+_IMAGE_ONLY_EVENTS = frozenset(
+    {RecordType.DISH_BEFORE, RecordType.DISH_AFTER, RecordType.WASTE_CHECK}
+)
+
+# pypetkitapi raises these before Petkit says anything about a video: the
+# request never got through, or the answer was about the session. They are
+# checked before the refusal types, which some of them extend.
+_NOT_REACHED_ERRORS = (
+    aiohttp.ClientError,
+    TimeoutError,
+    PetkitTimeoutError,
+    PetkitServerBusyError,
+    PetkitSessionError,
+    PetkitSessionExpiredError,
+    PetkitAuthenticationError,
+    PetkitAuthenticationUnregisteredEmailError,
+)
+
+# Petkit answered, and its answer carries no video. A missing mediaApi is a
+# bare ValueError, because that is how the library raises it.
+_REFUSED_ERRORS = (PypetkitError, ValueError)
+
+
+def _error_name(err: Exception) -> str:
+    """Give an exception's type and message, the type alone when there is none."""
+    return f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
+
+
+def _cloud_refused(err: Exception) -> bool:
+    """Tell whether Petkit answered a video request without serving a video.
+
+    Anything else, a request Petkit never answered included, leaves the
+    video's attempts as they were.
+    """
+    if isinstance(err, _NOT_REACHED_ERRORS):
+        return False
+    if isinstance(err, PetkitInvalidHTTPResponseCodeError):
+        # The library raises this one class for every status outside 502-504.
+        # The aiohttp error it chains still holds the status.
+        status = getattr(err.__cause__, "status", None)
+        return status is not None and 400 <= status < 500
+    return isinstance(err, _REFUSED_ERRORS)
+
+
+async def _fill_free_tier_videos(
+    client, device, media_lst: list[MediaCloud], attempts: Counter[str]
+) -> tuple[list[MediaCloud], set[str]]:
+    """Give media entries without a video URL one, to try without Care+.
+
+    pypetkitapi builds a video URL only for an active Care+ subscription, so
+    on a free account every entry reaches the download step without one. This
+    asks the library to build that same URL and returns copies carrying it,
+    plus the URLs it added. The device's own media list is left untouched.
+    """
+    device_nfo = device.device_nfo
+    user = device.user
+    if device_nfo is None or user is None:
+        return media_lst, set()
+
+    # Pair each media entry with the raw record its event id was built from.
+    records: dict[str, Any] = {}
+    if isinstance(device, Feeder):
+        for record_type in RecordTypeLST:
+            for record in getattr(device.device_records, record_type, None) or []:
+                for item in record.items or []:
+                    records[item.event_id] = item
+    elif isinstance(device, (Litter, WaterFountain)):
+        for record in device.device_records or []:
+            records[f"{device_nfo.device_id}_{record.timestamp}"] = record
+    else:
+        return media_lst, set()
+
+    filled: list[MediaCloud] = []
+    attempted: set[str] = set()
+    for media in media_lst:
+        record = records.get(media.event_id)
+        if (
+            media.video
+            or media.event_type in _IMAGE_ONLY_EVENTS
+            or record is None
+            or not record.media_api
+        ):
+            filled.append(media)
+            continue
+        # The library gates the URL on the subscription flag; pass it as
+        # active so it builds the URL the cloud may then refuse.
+        url = await client.media_manager.construct_video_url(
+            device_nfo.device_type, record, user.id, True
+        )
+        if url and attempts[url] < FREE_TIER_VIDEO_MAX_ATTEMPTS:
+            media = replace(media, video=url)
+            attempted.add(url)
+        filled.append(media)
+    return filled, attempted
 
 
 class PetkitDataUpdateCoordinator(DataUpdateCoordinator):
@@ -176,6 +286,8 @@ class PetkitMediaUpdateCoordinator(DataUpdateCoordinator):
         self.media_table = {}
         self.delete_after = 0
         self.media_path = Path()
+        self.free_tier_video = False
+        self._free_tier_attempts: Counter[str] = Counter()
         self._media_task: asyncio.Task[None] | None = None
         self._startup_unsub: Callable[[], None] | None = None
         # Load configuration
@@ -187,6 +299,9 @@ class PetkitMediaUpdateCoordinator(DataUpdateCoordinator):
         event_type_config = media_options.get(CONF_MEDIA_EV_TYPE, DEFAULT_EVENTS)
         dl_image = media_options.get(CONF_MEDIA_DL_IMAGE, DEFAULT_DL_IMAGE)
         dl_video = media_options.get(CONF_MEDIA_DL_VIDEO, DEFAULT_DL_VIDEO)
+        self.free_tier_video = media_options.get(
+            CONF_FREE_TIER_VIDEO, DEFAULT_FREE_TIER_VIDEO
+        )
         self.delete_after = media_options.get(CONF_DELETE_AFTER, DEFAULT_DELETE_AFTER)
         self.event_type = [RecordType(element.lower()) for element in event_type_config]
 
@@ -262,6 +377,7 @@ class PetkitMediaUpdateCoordinator(DataUpdateCoordinator):
     ) -> None:
         """Update media files."""
         client = self.config_entry.runtime_data.client
+        no_video: list[str] = []
 
         try:
             for device in devices_lst:
@@ -276,6 +392,12 @@ class PetkitMediaUpdateCoordinator(DataUpdateCoordinator):
                     LOGGER.debug("No medias found for device id = %s", device)
                     continue
 
+                attempted_videos: set[str] = set()
+                if self.free_tier_video and MediaType.VIDEO in self.media_type:
+                    media_lst, attempted_videos = await _fill_free_tier_videos(
+                        client, entity, media_lst, self._free_tier_attempts
+                    )
+
                 LOGGER.debug(
                     "Gathering medias files onto disk for device id = %s", device
                 )
@@ -289,7 +411,11 @@ class PetkitMediaUpdateCoordinator(DataUpdateCoordinator):
                 if to_dl:
                     dl_mgt = DownloadDecryptMedia(self.media_path, client)
                     for media in to_dl:
-                        await dl_mgt.download_file(media, self.media_type)
+                        if media.video in attempted_videos:
+                            if reason := await self._async_attempt_video(dl_mgt, media):
+                                no_video.append(reason)
+                        else:
+                            await dl_mgt.download_file(media, self.media_type)
                     disk_media = await client.media_manager.gather_all_media_from_disk(
                         self.media_path, device
                     )
@@ -300,6 +426,15 @@ class PetkitMediaUpdateCoordinator(DataUpdateCoordinator):
                     len(to_dl),
                 )
                 self.media_table[device] = deepcopy(disk_media)
+            if no_video:
+                LOGGER.warning(
+                    "No video for %s attempt(s) this run: %s. A video Petkit "
+                    "will not serve is tried at most %s times, then left alone. "
+                    "Anything else is tried again next run",
+                    len(no_video),
+                    "; ".join(dict.fromkeys(no_video)),
+                    FREE_TIER_VIDEO_MAX_ATTEMPTS,
+                )
             LOGGER.debug("Update media files finished for all devices")
             await self._async_delete_old_media()
             self.async_set_updated_data(self.media_table)
@@ -307,6 +442,39 @@ class PetkitMediaUpdateCoordinator(DataUpdateCoordinator):
             raise
         except Exception:  # noqa: BLE001
             LOGGER.exception("Failed to update Petkit media files")
+
+    async def _async_attempt_video(
+        self, dl_mgt: DownloadDecryptMedia, media: MediaCloud
+    ) -> str | None:
+        """Download an entry whose video URL is a free-tier attempt.
+
+        Return why no video landed, or None when it did. Only an answer from
+        Petkit that carries no video spends one of the video's attempts. A
+        request that never got such an answer leaves the count alone, and the
+        next run asks again.
+        """
+        if MediaType.IMAGE in self.media_type:
+            # The library fetches the image before the video. Fetched in a
+            # call of its own, an image that fails is never taken for the
+            # cloud refusing the video.
+            try:
+                await dl_mgt.download_file(media, [MediaType.IMAGE])
+            except Exception as err:  # noqa: BLE001
+                return f"not reached, the image failed first: {_error_name(err)}"
+        try:
+            await dl_mgt.download_file(media, [MediaType.VIDEO])
+            video_file = await dl_mgt.get_fpath(
+                f"{media.device_id}_{media.timestamp}.{MediaType.VIDEO}"
+            )
+            if await aiofiles.os.path.exists(str(video_file)):
+                return None
+            reason = "no video in the response"
+        except Exception as err:  # noqa: BLE001
+            if not _cloud_refused(err):
+                return f"not reached: {_error_name(err)}"
+            reason = _error_name(err)
+        self._free_tier_attempts[media.video] += 1
+        return reason
 
     async def _async_delete_old_media(self) -> None:
         """Delete old media files based on the retention policy."""

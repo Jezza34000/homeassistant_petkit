@@ -987,6 +987,7 @@
           "medias_options": {
             "data": {
               "delete_media_after": "Delete media after (days)",
+              "free_tier_video": "Attempt videos without Care+",
               "media_dl_image": "Fetch images",
               "media_dl_video": "Fetch videos",
               "media_ev_type": "Event type for download",
@@ -995,6 +996,7 @@
             },
             "data_description": {
               "delete_media_after": "Delete downloaded media after the specified number of days. (0 = never delete)",
+              "free_tier_video": "Videos normally require an active Care+ subscription. When enabled, videos are still requested for accounts without Care+. Petkit may reject the request. Requires \"Fetch videos\" to be on.",
               "media_dl_image": "Download all images from your devices, filtered by the selected events below (no active Care+ subscription required).",
               "media_dl_video": "Download all videos from your devices, filtered by the selected events below. (required an active Care+ subscription)",
               "media_path": "Path where the media will be stored. If not specified, the media will be stored in /media Home Assistant folder.",
