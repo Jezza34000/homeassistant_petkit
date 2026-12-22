@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from pypetkitapi import (
+    CTW3,
     D4H,
     D4SH,
     T7,
@@ -263,7 +264,7 @@ SELECT_MAPPING: dict[type[PetkitDevices], list[PetKitSelectDesc]] = {
             current_option=_fountain_mode,
             options=lambda: list(FOUNTAIN_WORKING_MODE_W5.values()),
             action=_handle_fountain_mode,
-            only_for_types=[W5],
+            only_for_types=[W5, CTW3],
         ),
         PetKitSelectDesc(
             key="Flow",
