@@ -439,12 +439,12 @@ class PetkitIotMqttListener:
         """Disconnect and stop the paho network thread in an executor."""
         try:
             client.disconnect()
-        except Exception as err:  # noqa: BLE001
+        except Exception as err:
             LOGGER.debug("Disconnect raised: %s", err, exc_info=True)
 
         try:
             client.loop_stop()
-        except Exception as err:  # noqa: BLE001
+        except Exception as err:
             LOGGER.debug("Loop_stop raised: %s", err, exc_info=True)
 
     def _on_connect(self, client, userdata, flags, reason_code, properties) -> None:

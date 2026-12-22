@@ -417,9 +417,7 @@ class PetkitBluetoothUpdateCoordinator(DataUpdateCoordinator):
                     device_id,
                 )
                 continue
-            LOGGER.debug(
-                "Updating bluetooth connection for device id = %s", device_id
-            )
+            LOGGER.debug("Updating bluetooth connection for device id = %s", device_id)
             task = self.config.async_create_background_task(
                 self.hass,
                 self._async_update_bluetooth_connection(device_id),
