@@ -40,6 +40,7 @@ from homeassistant.components.button import ButtonEntity, ButtonEntityDescriptio
 
 from .const import DOMAIN, LOGGER, POWER_ONLINE_STATE
 from .entity import PetKitDescSensorBase, PetkitEntity
+from .schedule import D4
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -92,7 +93,7 @@ BUTTON_MAPPING: dict[type[PetkitDevices], list[PetKitButtonDesc]] = {
             action=lambda api, device: api.send_api_request(
                 device.id, FeederCommand.FOOD_REPLENISHED
             ),
-            only_for_types=[D4S, D4H, D4SH],
+            only_for_types=[D4, D4S, D4H, D4SH],
         ),
         PetKitButtonDesc(
             key="Play sound",
