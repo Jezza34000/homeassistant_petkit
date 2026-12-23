@@ -7,6 +7,7 @@
 ## 🚀 Features
 
 - 🎮 **Control** Send commands to your Petkit devices directly from Home Assistant (feeding schedules, settings, manual actions.)
+  The [dispenser schedule card][schedule-card] shows today's scheduled meal status using the feeder's local date. Manual feeds and previous days' records do not override it.
 - 📊 **Monitor** Track your pet's activity in real time: (feeding history, water intake, litter box usage and device health.)
 - 📡 **Bluetooth Relay** Keep your fountain connected locally via another Petkit device acting as a bluetooth relay.
 - 🖼️ **Media** Browse and access photos & videos captured by your devices directly in the HA `Media` section.
