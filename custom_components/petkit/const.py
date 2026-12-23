@@ -25,6 +25,7 @@ CONF_STREAM_CONTROL_MODE = "stream_control_mode"
 
 MEDIA_SECTION = "medias_options"
 CONF_MEDIA_DL_VIDEO = "media_dl_video"
+CONF_FREE_TIER_VIDEO = "free_tier_video"
 CONF_MEDIA_DL_IMAGE = "media_dl_image"
 CONF_MEDIA_EV_TYPE = "media_ev_type"
 CONF_DELETE_AFTER = "delete_media_after"
@@ -78,6 +79,8 @@ DEFAULT_EVENTS = [
 ]
 FOUNTAIN_MEDIA_EVENTS = ["Pet_detect", "Drink_over"]
 DEFAULT_DL_VIDEO = False
+DEFAULT_FREE_TIER_VIDEO = False
+FREE_TIER_VIDEO_MAX_ATTEMPTS = 3
 DEFAULT_DL_IMAGE = True
 DEFAULT_SMART_POLLING = True
 DEFAULT_REALTIME_MQTT = False
