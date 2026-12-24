@@ -406,6 +406,9 @@
       },
       "total_time": {
         "name": "Całkowite użycie"
+      },
+      "device_records_history": {
+        "name": "Historia rekordów urządzenia"
       }
     },
     "switch": {
