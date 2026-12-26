@@ -582,6 +582,9 @@
       "sand_tray_left_days": {
         "name": "Dagar kvar för sandbricka"
       },
+      "device_records_history": {
+        "name": "Enhetshistorik"
+      },
       "last_pack_time": {
         "name": "Senaste påsanvändning"
       }

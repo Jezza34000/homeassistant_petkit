@@ -30,9 +30,10 @@ from pypetkitapi import (
 )
 
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
-from homeassistant.core import Event, callback
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import (
@@ -51,11 +52,14 @@ from .const import (
     DEFAULT_MEDIA_PATH,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    EVENT_RECORD_ADDED,
     LOGGER,
     MEDIA_SECTION,
+    RECORD_TRACKERS,
     SCAN_INTERVAL_FAST,
     SCAN_INTERVAL_SLOW,
 )
+from .records import PetVisits, RecordTracker, record_event_data, visit_owners
 
 
 class PetkitDataUpdateCoordinator(DataUpdateCoordinator):
@@ -76,6 +80,13 @@ class PetkitDataUpdateCoordinator(DataUpdateCoordinator):
         self.current_devices = set()
         self.fast_poll_tic = 0
         self.mqtt_connected = False
+        # Litter records already seen, per device id. Kept in hass.data so a
+        # reload neither repeats nor loses records.
+        self._started = int(datetime.now(UTC).timestamp())
+        self._record_trackers: dict[int, RecordTracker] = hass.data.setdefault(
+            RECORD_TRACKERS, {}
+        ).setdefault(config_entry.entry_id, {})
+        self._pet_visits = PetVisits()
 
     def enable_smart_polling(self, nb_tic: int) -> None:
         """Enable smart polling."""
@@ -151,7 +162,64 @@ class PetkitDataUpdateCoordinator(DataUpdateCoordinator):
                             remove_config_entry_id=self.config_entry.entry_id,
                         )
             self.previous_devices = self.current_devices
+            try:
+                await self._take_back_given_visits(data)
+            except Exception:  # noqa: BLE001 - never fail the refresh for this
+                LOGGER.exception("Could not check the pets' last PetKit visits")
+            try:
+                self._fire_new_record_events(data)
+            except Exception:  # noqa: BLE001 - never fail the refresh for events
+                LOGGER.exception("Could not fire PetKit record events")
             return data
+
+    async def _take_back_given_visits(self, data: dict[int, Any]) -> None:
+        """Correct the pets whose last visit was given to another pet."""
+        boxes = [device for device in data.values() if isinstance(device, Litter)]
+        pets = [device for device in data.values() if isinstance(device, Pet)]
+        owners = visit_owners(boxes)
+        corrected = [pet for pet in pets if self._pet_visits.take_back(pet, owners)]
+        if corrected:
+            # Fill in the visits of today that are the pet's own
+            for box in boxes:
+                await self.config_entry.runtime_data.client.populate_pet_stats(box)
+        for pet in pets:
+            self._pet_visits.remember(pet)
+
+    def _fire_new_record_events(self, data: dict[int, Any]) -> None:
+        """Fire petkit_record_added for each litter record not seen before.
+
+        Records already listed on the first fetch after startup are not
+        reported (records.RecordTracker), so a restart does not replay the day.
+        """
+        now = int(datetime.now(UTC).timestamp())
+        for device_id, device in data.items():
+            if not isinstance(device, Litter):
+                continue
+            tracker = self._record_trackers.get(device_id)
+            if tracker is None:
+                tracker = self._record_trackers[device_id] = RecordTracker(
+                    self._started
+                )
+            new_records = tracker.new_records(device.device_records, now)
+            if not new_records:
+                continue
+            device_name = device.name or f"PetKit {device_id}"
+            for record in new_records:
+                self._fire_record_event(
+                    record_event_data(device_id, device_name, record)
+                )
+
+    def _fire_record_event(self, event_data: dict[str, Any]) -> None:
+        """Fire a record event, once automations can hear it.
+
+        Home Assistant arms automations at the end of its startup.
+        """
+
+        @callback
+        def _fire(hass: HomeAssistant) -> None:
+            hass.bus.async_fire(EVENT_RECORD_ADDED, event_data)
+
+        async_at_started(self.hass, _fire)
 
 
 class PetkitMediaUpdateCoordinator(DataUpdateCoordinator):
