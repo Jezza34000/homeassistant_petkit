@@ -355,6 +355,37 @@ def _today_record_status_by_time(
     return out
 
 
+def manual_feeds_today(feeder: Any) -> list[dict[str, Any]] | None:
+    """Today's completed feeds that were not part of the feeding plan."""
+    feed = getattr(getattr(feeder, "device_records", None), "feed", None)
+    if feed is None:
+        return None
+    now = device_now(feeder)
+    today = int(now.strftime("%Y%m%d"))
+    device_type = feeder_device_type(feeder)
+    sources = {"dispensed_local": "feeder", "dispensed_remote": "app"}
+    feeds = []
+    for block in feed:
+        if _coerce_int(getattr(block, "day", None), -1) != today:
+            continue
+        for item in getattr(block, "items", None) or []:
+            _, native = _status_from_record(
+                item, _seconds_of_day(now), device_type=device_type
+            )
+            if native not in sources:
+                continue
+            minutes, seconds = divmod(_coerce_int(_item_attr(item, "time"), 0), 60)
+            hours, minutes = divmod(minutes, 60)
+            feeds.append(
+                {
+                    "time": f"{hours:02}:{minutes:02}:{seconds:02}",
+                    "amount": _real_amount(_item_attr(item, "state")),
+                    "source": sources[native],
+                }
+            )
+    return feeds
+
+
 def device_now(feeder: Any) -> datetime:
     """The current time where the feeder stands.
 
