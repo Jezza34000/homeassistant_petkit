@@ -242,3 +242,77 @@ template:
              | default([], true)
              | selectattr('pet_name', 'eq', 'Moon') | list | count }}
 ```
+
+## Litter box visits
+
+Every new record in a litter box's list (a visit, a cleaning, and so on) fires
+a `petkit_record_added` event, on every litter box model. The event carries
+`device_id`, `device_name` (the name in the PetKit app), `event_type_id`,
+`enum_event_type`, `record_timestamp`, `pet_id`, `pet_name`, `pet_weight`
+(grams), `duration` (seconds in the box, when the record has both times) and
+`record`, a summary of the record with `time_in` and `time_out`. Video keys,
+signed media URLs and the account id are left out. Use the event's own data in
+automations: the sensors may not have updated yet when it fires.
+
+Each record fires once, as it is when first seen. Changes to a record already
+seen don't fire again: a pet filled in later, or events added inside it (on
+camera models, cleaning after a visit is part of the visit's record, so it
+usually fires no event of its own). The records already listed when the
+integration first loads after a restart don't fire, so a restart does not
+replay the day. An event can come late (for
+example after the box was offline, or when the integration is enabled again),
+so use `record_timestamp` for when it happened. If two PetKit accounts in Home
+Assistant share a box, each account fires its own event for the same record.
+
+Some records are missed:
+
+1. One made while Home Assistant is down.
+2. One made while PetKit can't be reached at startup and setup is retrying.
+3. One that reaches PetKit after a restart but is stamped more than 10 minutes
+   before it, or one that arrives more than two days late.
+4. On the T3 and T4, one from just before midnight that wasn't fetched by then:
+   their list holds one day.
+
+On the T3 and T4, the diagnostic `Device records history` sensor shows the
+time of the last pet visit, with today's records, newest first, in its
+`records` attribute (not stored by the recorder).
+
+### Correct which pet used the box
+
+`petkit.update_litter_box_usage_record` assigns a visit to another pet, as
+the app does. It needs the box's `device_id`, the visit's `time_out` (from
+the event or the `records` attribute), the `new_pet_id`, and the
+`old_pet_id` when the visit already has a pet:
+
+```yaml
+triggers:
+  - trigger: event
+    event_type: petkit_record_added
+    event_data:
+      event_type_id: 10
+conditions:
+  - condition: template
+    # No pet: a missing, zero or negative pet id. old_pet_id is then left
+    # out and sent as -3, as the PetKit app does for a visit with no pet.
+    value_template: >
+      {{ (trigger.event.data.pet_id or 0) <= 0
+         and trigger.event.data.record.time_out is defined }}
+actions:
+  # Replace 123456789 with the pet id another source (a camera, a tag) chose
+  - action: petkit.update_litter_box_usage_record
+    data:
+      device_id: "{{ trigger.event.data.device_id }}"
+      time_out: "{{ trigger.event.data.record.time_out }}"
+      new_pet_id: 123456789
+# Two visits can arrive in one update: run them one after the other
+mode: queued
+```
+
+When a visit of today gets another pet, here or in the app, the first pet's own
+sensors go back to its visit before that one at the next update. If there is
+none today and none was seen since the integration started, they read as they do
+after a restart. A urine pH, urination or defecation value from that visit can
+stay until the pet's next visit with such a result.
+
+`petkit.update_pet_weight` sets the weight in a pet's profile in kg, g or
+lbs, like the pet weight number entity.
