@@ -18,9 +18,10 @@ from typing import TYPE_CHECKING, Any
 from pypetkitapi import D3, D4S, D4SH, W7H, Feeder, Litter, WaterFountain
 
 from homeassistant.components.persistent_notification import async_create, async_dismiss
-from homeassistant.helpers import translation
+from homeassistant.helpers import device_registry as dr, translation
 
 from .const import (
+    DOMAIN,
     NOTIFICATION_CAT_FEEDER_ERROR,
     NOTIFICATION_CAT_FEEDER_FOOD_LOW,
     NOTIFICATION_CAT_FOUNTAIN_CWT_EMPTY,
@@ -55,15 +56,6 @@ def _safe_get(obj: Any, *attrs: str, default: Any = None) -> Any:
         return default
     else:
         return obj
-
-
-def _device_name(device: Any) -> str:
-    """Return a human-readable device name."""
-    return (
-        _safe_get(device, "device_nfo", "device_name")
-        or _safe_get(device, "name")
-        or f"Petkit device {device.id}"
-    )
 
 
 class PetkitNotificationManager:
@@ -178,11 +170,44 @@ class PetkitNotificationManager:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _notify(self, notification_id: str, title: str, message: str) -> None:
+    def _device_name(self, device: Litter | Feeder | WaterFountain) -> str:
+        """Prefer a Home Assistant rename, then the name used by DeviceInfo."""
+        user_name = None
+        if device.sn:
+            registry = dr.async_get(self.hass)
+            identifier = (DOMAIN, device.sn)
+            entry_id = self._coordinator.config_entry.entry_id
+            if hasattr(registry, "async_get_device_by_identifier"):
+                entry = registry.async_get_device_by_identifier(identifier, entry_id)
+            else:
+                # Older HA releases only support unscoped lookups.
+                entry = registry.async_get_device(identifiers={identifier})
+                if entry and entry_id not in entry.config_entries:
+                    entry = None
+            if entry:
+                user_name = entry.name_by_user
+
+        # pypetkitapi defaults a missing device_nfo.device_name to "unnamed_device".
+        for value in (
+            user_name,
+            device.name,
+            _safe_get(device, "device_nfo", "device_name"),
+        ):
+            name = (value or "").strip()
+            if name and name.casefold() != "unnamed_device":
+                return name
+        return f"Petkit device {device.id}"
+
+    def _notify(
+        self,
+        notification_id: str,
+        device: Litter | Feeder | WaterFountain,
+        message: str,
+    ) -> None:
         async_create(
             self.hass,
             message=message,
-            title=title,
+            title=f"Petkit — {self._device_name(device)}",
             notification_id=notification_id,
         )
 
@@ -242,7 +267,7 @@ class PetkitNotificationManager:
                     label = self._translate_litter_event(current_event)
                     self._notify(
                         f"petkit_{device.id}_litter_event",
-                        f"Petkit — {_device_name(device)}",
+                        device,
                         label,
                     )
             elif current_event != prev_event:
@@ -255,7 +280,7 @@ class PetkitNotificationManager:
         if rose and self._category_enabled(NOTIFICATION_CAT_LITTER_BOX_FULL):
             self._notify(
                 f"petkit_{device.id}_box_full",
-                f"Petkit — {_device_name(device)}",
+                device,
                 "The waste bin is full and needs to be emptied.",
             )
         elif fell:
@@ -268,7 +293,7 @@ class PetkitNotificationManager:
         if rose and self._category_enabled(NOTIFICATION_CAT_LITTER_SAND_LOW):
             self._notify(
                 f"petkit_{device.id}_sand_lack",
-                f"Petkit — {_device_name(device)}",
+                device,
                 "Litter level is low. Please refill.",
             )
         elif fell:
@@ -282,7 +307,7 @@ class PetkitNotificationManager:
         if rose and self._category_enabled(NOTIFICATION_CAT_LITTER_ERROR):
             self._notify(
                 f"petkit_{device.id}_error",
-                f"Petkit — {_device_name(device)}",
+                device,
                 str(error_msg),
             )
         elif fell:
@@ -313,7 +338,7 @@ class PetkitNotificationManager:
         if rose and self._category_enabled(NOTIFICATION_CAT_FEEDER_FOOD_LOW):
             self._notify(
                 f"petkit_{device.id}_food_low",
-                f"Petkit — {_device_name(device)}",
+                device,
                 "Food level is low. Please refill.",
             )
         elif fell:
@@ -327,7 +352,7 @@ class PetkitNotificationManager:
         if rose and self._category_enabled(NOTIFICATION_CAT_FEEDER_ERROR):
             self._notify(
                 f"petkit_{device.id}_error",
-                f"Petkit — {_device_name(device)}",
+                device,
                 str(error_msg),
             )
         elif fell:
@@ -350,7 +375,7 @@ class PetkitNotificationManager:
         if rose and self._category_enabled(NOTIFICATION_CAT_FOUNTAIN_WATER_LOW):
             self._notify(
                 f"petkit_{device.id}_lack_warning",
-                f"Petkit — {_device_name(device)}",
+                device,
                 "Water level is low. Please refill.",
             )
         elif fell:
@@ -367,7 +392,7 @@ class PetkitNotificationManager:
         if rose and self._category_enabled(NOTIFICATION_CAT_FOUNTAIN_CWT_LOW):
             self._notify(
                 f"petkit_{device.id}_clean_water_tank_low",
-                f"Petkit — {_device_name(device)}",
+                device,
                 "Clean water tank is low. Please refill.",
             )
         elif fell:
@@ -379,7 +404,7 @@ class PetkitNotificationManager:
         if rose and self._category_enabled(NOTIFICATION_CAT_FOUNTAIN_CWT_EMPTY):
             self._notify(
                 f"petkit_{device.id}_clean_water_tank_empty",
-                f"Petkit — {_device_name(device)}",
+                device,
                 "Clean water tank is empty. Please refill.",
             )
         elif fell:
@@ -390,7 +415,7 @@ class PetkitNotificationManager:
         if rose and self._category_enabled(NOTIFICATION_CAT_FOUNTAIN_WT_FULL):
             self._notify(
                 f"petkit_{device.id}_waste_tank_full",
-                f"Petkit — {_device_name(device)}",
+                device,
                 "Waste tank is full. Please empty.",
             )
         elif fell:
@@ -406,7 +431,7 @@ class PetkitNotificationManager:
         if rose and self._category_enabled(NOTIFICATION_CAT_FOUNTAIN_FILTER):
             self._notify(
                 f"petkit_{device.id}_filter_warning",
-                f"Petkit — {_device_name(device)}",
+                device,
                 "The water filter needs to be replaced.",
             )
         elif fell:

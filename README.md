@@ -11,7 +11,7 @@
 - 📡 **Bluetooth Relay** Keep your fountain connected locally via another Petkit device acting as a bluetooth relay.
 - 🖼️ **Media** Browse and access photos & videos captured by your devices directly in the HA `Media` section.
 - 📹 **Live Stream** Watch live video from camera-equipped devices inside Home Assistant. (⚠ Firefox not supported.)
-- 🔔 **Notifications** Receive persistent notifications in Home Assistant just like in the official Petkit app (low food, filter alerts, and more.)
+- 🔔 **Notifications** Receive persistent notifications in Home Assistant just like in the official Petkit app (low food, filter alerts, and more). Titles use the device name you set in Home Assistant or, by default, its Petkit display name.
 - ⚡ **Real-time updates** Direct MQTT connection to Petkit’s servers for instant device updates.
 
 ## 📘 Integration Wiki
