@@ -329,6 +329,7 @@ def _status_from_record(
 
 def _today_record_status_by_time(
     feeder: Any,
+    now: datetime,
 ) -> dict[int, tuple[str, str | None, str | None]]:
     """Map seconds-since-midnight → (status, native_status, daily_id)."""
     out: dict[int, tuple[str, str | None, str | None]] = {}
@@ -337,9 +338,15 @@ def _today_record_status_by_time(
     if not feed:
         return out
     device_type = feeder_device_type(feeder)
-    now_secs = _seconds_of_day(device_now(feeder))
+    now_secs = _seconds_of_day(now)
+    today = int(now.strftime("%Y%m%d"))
     for block in feed:
+        if _coerce_int(getattr(block, "day", None), -1) != today:
+            continue
         for item in getattr(block, "items", None) or []:
+            # Match find_scheduled_feed: a manual feed can share the same time.
+            if _coerce_int(_item_attr(item, "src"), 0) != 1:
+                continue
             time_sec = _coerce_int(_item_attr(item, "time"), -1)
             if time_sec < 0:
                 continue
@@ -591,8 +598,9 @@ def flatten_schedule(feeder: Any) -> list[dict[str, Any]]:
     dual = is_dual_hopper(feeder)
     divisor = _amount_divisor(feeder, feeder_device_type(feeder))
     days = feed_daily_list_from_feeder(feeder)
-    status_by_time = _today_record_status_by_time(feeder)
-    today_iso = device_now(feeder).isoweekday()
+    now = device_now(feeder)
+    status_by_time = _today_record_status_by_time(feeder, now)
+    today_iso = now.isoweekday()
     plan_enabled = is_feeding_plan_enabled(feeder)
     groups = _group_items_by_key(days, dual, divisor)
 
@@ -601,7 +609,9 @@ def flatten_schedule(feeder: Any) -> list[dict[str, Any]]:
         iso_days = sorted(oem_weekday_to_iso(o) for o in group["oem_days"])
         time_sec = group["hour"] * 3600 + group["minute"] * 60
         status, native = _row_status(
-            plan_enabled, group["suspended"], status_by_time.get(time_sec)
+            plan_enabled,
+            group["suspended"],
+            status_by_time.get(time_sec) if today_iso in iso_days else None,
         )
         # D1/Mini: the card has no per-meal weekday UI, because the app has
         # none either — the mask is one plan-level Repeat control. Rows carry no

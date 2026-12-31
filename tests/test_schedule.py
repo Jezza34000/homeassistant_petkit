@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 import importlib.util
 from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import pytest
 
@@ -80,6 +81,43 @@ class TestWeekdays(unittest.TestCase):
 
 class TestFlatten(unittest.TestCase):
     """Plans become card rows: ISO weekdays, display amounts, stable keys."""
+
+    def test_schedule_status_ignores_other_days_and_manual_feeds(self):
+        """Neither a manual feed nor yesterday's entry may overwrite the plan."""
+        plan = _shape_a_plan(
+            [{"id": 1, "time": 18000, "name": "Breakfast", "amount": 15}],
+            repeats="1,2,3,4,5,6,7",
+        )
+        scheduled = _record(id="meal", src=1, time=18000, status=1)
+        manual = _record(id="extra", src=2, time=18000, status=3)
+        stale = _record(id="old", src=1, time=18000, status=3)
+        now = datetime(2026, 1, 2, 4, 0, tzinfo=UTC)
+        for items, previous in [([scheduled, manual], []), ([scheduled], [stale])]:
+            with (
+                self.subTest(items=items),
+                patch.object(_mod, "device_now", return_value=now),
+            ):
+                records = _records(20260102, *items)
+                records.feed.append(SimpleNamespace(day=20260101, items=previous))
+                feeder = _feeder(device_type="feedermini", plan=plan, records=records)
+                row = flatten_schedule(feeder)[0]
+                assert row["status"] == "skipped"
+                assert row["native_status"] == "cancelled"
+
+    def test_other_weekday_does_not_inherit_todays_status(self):
+        """A Monday plan at the same time as a Friday record stays pending."""
+        plan = _shape_a_plan(
+            [{"id": 1, "time": 18000, "name": "Breakfast", "amount": 15}],
+            repeats="2",
+        )
+        records = _records(20260102, _record(id="meal", src=1, time=18000, status=1))
+        feeder = _feeder(device_type="feedermini", plan=plan, records=records)
+        now = datetime(2026, 1, 2, 4, 0, tzinfo=UTC)
+        with patch.object(_mod, "device_now", return_value=now):
+            row = flatten_schedule(feeder)[0]
+        assert not row["today"]
+        assert row["status"] == "pending"
+        assert row["native_status"] is None
 
     def test_mini_shape_a_iso_weekdays(self):
         """A shape-A plan yields one row with no weekdays and a display amount."""
