@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import pytest
 
@@ -35,6 +36,7 @@ validate_row = _mod.validate_row
 device_now = _mod.device_now
 feeding_plan_state = _mod.feeding_plan_state
 find_scheduled_feed = _mod.find_scheduled_feed
+manual_feeds_today = _mod.manual_feeds_today
 scheduled_feed_refusal = _mod.scheduled_feed_refusal
 set_plan_suspended = _mod.set_plan_suspended
 _status_from_record = _mod._status_from_record  # noqa: SLF001
@@ -763,6 +765,51 @@ class TestSkipGuard(unittest.TestCase):
         assert now.utcoffset() == timedelta(hours=5, minutes=30)
         feeder.timezone = None
         assert device_now(feeder).utcoffset() is None
+
+    def test_device_clock_prefers_the_zone_name(self):
+        """The reported offset can lag behind a daylight saving change."""
+        feeder = _feeder(device_type="feedermini")
+        feeder.timezone = -7
+        feeder.locale = "Asia/Kolkata"
+        assert device_now(feeder).utcoffset() == timedelta(hours=5, minutes=30)
+        for unusable in (None, "", "en_US"):
+            with self.subTest(locale=unusable):
+                feeder.locale = unusable
+                assert device_now(feeder).utcoffset() == timedelta(hours=-7)
+
+
+class TestManualFeedsToday(unittest.TestCase):
+    """Only today's completed feeds from outside the plan are listed."""
+
+    def _feeds(self, records):
+        feeder = _feeder(device_type="feedermini", records=records)
+        with patch.object(_mod, "device_now", return_value=datetime(2026, 1, 2, 12)):
+            return manual_feeds_today(feeder)
+
+    def test_lists_button_and_app_feeds(self):
+        """Scheduled, failed, cancelled and earlier feeds are left out."""
+        done = SimpleNamespace(completed_at="2026-01-02T09:17:55", real_amount=5)
+        failed = SimpleNamespace(err_code="ia-1", real_amount=0)
+        records = _records(
+            20260102,
+            _record(src=1, time=27000, status=0, state=done),
+            _record(src=4, time=33475, status=0, state=done),
+            _record(src=3, time=33733, status=0, state=done),
+            _record(src=4, time=34254, status=0, state=failed),
+            _record(src=3, time=37509, status=1),
+        )
+        records.feed += _records(
+            20260101, _record(src=4, time=33475, status=0, state=done)
+        ).feed
+        assert self._feeds(records) == [
+            {"time": "09:17:55", "amount": 5, "source": "feeder"},
+            {"time": "09:22:13", "amount": 5, "source": "app"},
+        ]
+
+    def test_no_feeds_differs_from_no_records(self):
+        """An empty day counts zero; missing records are unknown."""
+        assert self._feeds(_records(20260102)) == []
+        assert self._feeds(None) is None
 
 
 class TestShapeAToday(unittest.TestCase):

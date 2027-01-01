@@ -463,6 +463,9 @@
       "manual_dispensed_hopper_2": {
         "default": "mdi:food-drumstick"
       },
+      "manual_feeds_today": {
+        "default": "mdi:gesture-tap-button"
+      },
       "odor_eliminator_n50_left_days": {
         "default": "mdi:scent",
         "state": {

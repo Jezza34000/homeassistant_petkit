@@ -14,6 +14,8 @@ from pypetkitapi import (
     D4SH,
     DEVICES_FEEDER,
     DEVICES_LITTER_BOX,
+    FEEDER,
+    FEEDER_MINI,
     FOUNTAIN_WITH_CAMERA,
     K2,
     K3,
@@ -64,6 +66,7 @@ from .const import (
     POWER_OPTIONS,
 )
 from .entity import PetKitDescSensorBase, PetkitEntity
+from .schedule import manual_feeds_today
 from .utils import (
     count_drink_events,
     get_last_drink_attributes,
@@ -374,6 +377,21 @@ SENSOR_MAPPING: dict[type[PetkitDevices], list[PetKitSensorDesc]] = {
             value=lambda device: get_raw_feed_plan_from_schedule(device),
             attributes=lambda device: get_raw_schedule(device),
             force_add=[D4H, D4SH],
+        ),
+        PetKitSensorDesc(
+            key="Manual feeds today",
+            translation_key="manual_feeds_today",
+            state_class=SensorStateClass.TOTAL_INCREASING,
+            value=lambda device: (
+                None if (feeds := manual_feeds_today(device)) is None else len(feeds)
+            ),
+            attributes=lambda device: {
+                "total_amount": sum(
+                    feed["amount"] for feed in manual_feeds_today(device) or []
+                ),
+                "feeds": manual_feeds_today(device) or [],
+            },
+            only_for_types=[FEEDER, FEEDER_MINI],
         ),
     ],
     Litter: [

@@ -610,6 +610,9 @@
       "manual_dispensed_hopper_2": {
         "name": "Manually dispensed hopper 2"
       },
+      "manual_feeds_today": {
+        "name": "Manual feeds today"
+      },
       "package_used": {
         "name": "Package used"
       },
