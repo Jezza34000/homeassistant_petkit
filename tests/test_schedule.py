@@ -766,6 +766,17 @@ class TestSkipGuard(unittest.TestCase):
         feeder.timezone = None
         assert device_now(feeder).utcoffset() is None
 
+    def test_device_clock_prefers_the_zone_name(self):
+        """The reported offset can lag behind a daylight saving change."""
+        feeder = _feeder(device_type="feedermini")
+        feeder.timezone = -7
+        feeder.locale = "Asia/Kolkata"
+        assert device_now(feeder).utcoffset() == timedelta(hours=5, minutes=30)
+        for unusable in (None, "", "en_US"):
+            with self.subTest(locale=unusable):
+                feeder.locale = unusable
+                assert device_now(feeder).utcoffset() == timedelta(hours=-7)
+
 
 class TestManualFeedsToday(unittest.TestCase):
     """Only today's completed feeds from outside the plan are listed."""

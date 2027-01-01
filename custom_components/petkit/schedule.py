@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 D4S = "d4s"
 D4SH = "d4sh"
@@ -389,10 +390,16 @@ def manual_feeds_today(feeder: Any) -> list[dict[str, Any]] | None:
 def device_now(feeder: Any) -> datetime:
     """The current time where the feeder stands.
 
-    The cloud reports the device's UTC offset in hours as ``timezone``; the
-    app judges "today" and "already passed" by that clock, not the phone's.
-    Falls back to the local clock when the offset is missing.
+    The cloud reports the device's zone name as ``locale`` and its UTC offset
+    in hours as ``timezone``; the app judges "today" and "already passed" by
+    that clock, not the phone's. The offset can be stale after a daylight
+    saving change, so the name wins. Falls back to the local clock when both
+    are missing.
     """
+    try:
+        return datetime.now(ZoneInfo(getattr(feeder, "locale", None)))
+    except (KeyError, OSError, TypeError, ValueError):
+        pass
     offset = getattr(feeder, "timezone", None)
     try:
         hours = float(offset)
