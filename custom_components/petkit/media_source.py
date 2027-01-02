@@ -140,9 +140,13 @@ class PetkitMediaSource(MediaSource):
         for child in sorted(path.iterdir()):
             LOGGER.debug("Media Source: Processing child %s in %s", child.name, path)
             if child.is_dir():
-                title = self.get_device_name_from_data(
-                    self.convert_date(child.name)
-                ).capitalize()
+                if len(child.relative_to(self.media_path).parts) == 1:
+                    # A device id can look like a date (20001106), so only
+                    # folders below the device level are read as dates.
+                    folder_name = child.name
+                else:
+                    folder_name = self.convert_date(child.name)
+                title = self.get_device_name_from_data(folder_name).capitalize()
 
                 if title.lower() == "snapshot":
                     media_class = MediaClass.IMAGE

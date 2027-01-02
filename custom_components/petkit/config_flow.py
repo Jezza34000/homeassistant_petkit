@@ -42,6 +42,7 @@ from .const import (
     CONF_BLE_RELAY_ENABLED,
     CONF_DELETE_AFTER,
     CONF_ENABLED_NOTIFICATIONS,
+    CONF_FREE_TIER_VIDEO,
     CONF_MEDIA_DL_IMAGE,
     CONF_MEDIA_DL_VIDEO,
     CONF_MEDIA_EV_TYPE,
@@ -55,6 +56,7 @@ from .const import (
     DEFAULT_DL_VIDEO,
     DEFAULT_ENABLED_NOTIFICATIONS,
     DEFAULT_EVENTS,
+    DEFAULT_FREE_TIER_VIDEO,
     DEFAULT_MEDIA_PATH,
     DEFAULT_SCAN_INTERVAL_BLUETOOTH,
     DEFAULT_SCAN_INTERVAL_MEDIA,
@@ -109,6 +111,15 @@ class PetkitOptionsFlowHandler(OptionsFlow):
                                     default=self.config_entry.options.get(
                                         MEDIA_SECTION, {}
                                     ).get(CONF_MEDIA_DL_VIDEO, DEFAULT_DL_VIDEO),
+                                ): BooleanSelector(BooleanSelectorConfig()),
+                                vol.Required(
+                                    CONF_FREE_TIER_VIDEO,
+                                    default=self.config_entry.options.get(
+                                        MEDIA_SECTION, {}
+                                    ).get(
+                                        CONF_FREE_TIER_VIDEO,
+                                        DEFAULT_FREE_TIER_VIDEO,
+                                    ),
                                 ): BooleanSelector(BooleanSelectorConfig()),
                                 vol.Optional(
                                     CONF_MEDIA_EV_TYPE,
@@ -303,6 +314,7 @@ class PetkitFlowHandler(ConfigFlow, domain=DOMAIN):
                                 CONF_SCAN_INTERVAL_MEDIA: DEFAULT_SCAN_INTERVAL_MEDIA,
                                 CONF_MEDIA_DL_IMAGE: DEFAULT_DL_IMAGE,
                                 CONF_MEDIA_DL_VIDEO: DEFAULT_DL_VIDEO,
+                                CONF_FREE_TIER_VIDEO: DEFAULT_FREE_TIER_VIDEO,
                                 CONF_MEDIA_EV_TYPE: DEFAULT_EVENTS,
                                 CONF_DELETE_AFTER: DEFAULT_DELETE_AFTER,
                             },
